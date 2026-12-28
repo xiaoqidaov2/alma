@@ -145,8 +145,12 @@ type ClientConfig struct {
 	ConnectCode     string
 	RegistrationKey string
 	DeviceName      string
-	E2E             bool
-	Retired         bool
+	// Device is the device label sent in register (presence's `device`).
+	Device string
+	// OnPeer receives relay-forwarded peer frames from other agents.
+	OnPeer  func(PeerFrame)
+	E2E     bool
+	Retired bool
 	// LocalAddr is 127.0.0.1:<port> of the local server.
 	LocalAddr string
 	Host      Host
@@ -266,6 +270,9 @@ type Client struct {
 	parkTimer *time.Timer
 
 	caps relayCaps
+
+	peerMu   sync.Mutex
+	peerWait map[string]chan peerReply
 }
 
 // parkedLeg is one phone's E2E tunnel while the relay link is down.
@@ -292,7 +299,7 @@ func newClient(cfg ClientConfig, t timing) *Client {
 		streamWindow: math.Inf(1), unacked: map[string]float64{}, creditWake: map[string]chan struct{}{},
 		httpAborts: map[string]*inflight{}, localSockets: map[string]*localSocket{},
 		responders: map[string]*Responder{}, bodies: map[string]*streamedBody{}, tunnelOpened: map[string]time.Time{},
-		parked: map[string]*parkedLeg{},
+		parked: map[string]*parkedLeg{}, peerWait: map[string]chan peerReply{},
 	}
 	c.traffic = newTrafficMeter(c.log)
 	c.repeats = newRepeatGuard(c.log)
@@ -617,6 +624,11 @@ func (c *Client) run(rc *relayConn, target, tokenHash string) {
 		name = "Alma Desktop"
 	}
 	reg.Set("name", name)
+	device := c.cfg.Device
+	if device == "" {
+		device = name
+	}
+	reg.Set("device", device)
 	if c.cfg.RegistrationKey != "" {
 		reg.Set("key", c.cfg.RegistrationKey)
 	}
@@ -1211,6 +1223,12 @@ func (c *Client) handleFrame(frame *jsonx.Object) {
 		c.mu.Lock()
 		c.onAckLocked(jsField(frame, "id"), jsonx.ToNumber(frame.Val("n")))
 		c.mu.Unlock()
+	case "peer":
+		c.handlePeerFrame(frame)
+	case "peerack":
+		c.resolvePeer(jsField(frame, "id"), peerReply{ok: true})
+	case "peererr":
+		c.resolvePeer(jsField(frame, "id"), peerReply{err: orDefault(frame, "error", "peer delivery failed")})
 	case "error":
 		c.mu.Lock()
 		c.clearRegisterTimerLocked()

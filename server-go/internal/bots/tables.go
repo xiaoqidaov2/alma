@@ -58,6 +58,22 @@ func EnsureTables(ctx context.Context, db *sql.DB) error {
 			joined_at TEXT NOT NULL,
 			PRIMARY KEY (room_thread_id, bot_id)
 		)`,
+		`CREATE TABLE IF NOT EXISTS bot_room_remote_members (
+			room_thread_id TEXT NOT NULL REFERENCES bot_rooms(thread_id) ON DELETE CASCADE,
+			device_id TEXT NOT NULL,
+			device_name TEXT NOT NULL DEFAULT '',
+			bot_id TEXT NOT NULL,
+			slug TEXT NOT NULL,
+			name TEXT NOT NULL,
+			avatar TEXT,
+			color TEXT NOT NULL DEFAULT '',
+			description TEXT NOT NULL DEFAULT '',
+			role TEXT NOT NULL DEFAULT 'member',
+			enabled INTEGER NOT NULL DEFAULT 1,
+			joined_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (room_thread_id, device_id, bot_id)
+		)`,
 		`CREATE TABLE IF NOT EXISTS bot_goals (
 			id TEXT PRIMARY KEY,
 			room_thread_id TEXT NOT NULL REFERENCES bot_rooms(thread_id) ON DELETE CASCADE,
@@ -103,6 +119,8 @@ func EnsureTables(ctx context.Context, db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_bots_slug ON bots(slug)`,
 		`CREATE INDEX IF NOT EXISTS idx_bots_dm_thread ON bots(dm_thread_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_bot_room_members_bot ON bot_room_members(bot_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_bot_room_remote_members_device ON bot_room_remote_members(device_id, bot_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_bot_room_remote_members_room ON bot_room_remote_members(room_thread_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_bot_goals_room ON bot_goals(room_thread_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_bot_goal_tasks_goal ON bot_goal_tasks(goal_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_bot_group_memberships_target ON bot_group_memberships(target_kind, platform, target_id)`,

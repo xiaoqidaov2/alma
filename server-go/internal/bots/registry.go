@@ -48,6 +48,12 @@ type BotAuthorMeta struct {
 	Name   string  `json:"name"`
 	Avatar *string `json:"avatar,omitempty"`
 	Color  string  `json:"color,omitempty"`
+	// Remote room members keep their raw botId in BotID and their composite
+	// deviceId+botId in MemberKey; messages use MemberKey as the line identity.
+	MemberKey  string `json:"memberKey,omitempty"`
+	DeviceID   string `json:"deviceId,omitempty"`
+	DeviceName string `json:"deviceName,omitempty"`
+	Remote     bool   `json:"remote,omitempty"`
 
 	// Model is the "provider:model" a room post was written with. The host
 	// stamps it with its names (botRan), and it is on no other author.
@@ -104,6 +110,11 @@ type BotProfile struct {
 	UpdatedAt       string               `json:"updatedAt"`
 	SpentTodayUsd   float64              `json:"spentTodayUsd,omitempty"`
 	Groups          []BotGroupMembership `json:"groups,omitempty"`
+	// Remote members are synthetic profiles built from a room roster entry.
+	RemoteBotID string `json:"remoteBotId,omitempty"`
+	DeviceID    string `json:"deviceId,omitempty"`
+	DeviceName  string `json:"deviceName,omitempty"`
+	Remote      bool   `json:"remote,omitempty"`
 	// Channels are the chats that belong to the bot (channelConfig's chats):
 	// their messages go to the bot's DM thread.
 	Channels []ChannelBinding `json:"channels,omitempty"`
@@ -145,27 +156,27 @@ type CreateBotInput struct {
 
 // UpdateBotInput patches a bot profile (non-nil fields applied).
 type UpdateBotInput struct {
-	Slug               *string
-	Name               *string
-	Avatar             *string
-	ClearAvatar        bool
-	Color              *string
-	Description        *string
-	Soul               *string
-	DmThreadID         *string
-	ClearDmThreadID    bool
-	Model              *string
-	ClearModel         bool
-	ReasoningEffort    *string
-	ClearEffort        bool
-	WorkspaceID        *string
-	ClearWorkspaceID   bool
-	Permissions        map[string]string
-	ClearPermissions   bool
-	DailyBudgetUsd     *float64
-	ClearDailyBudget   bool
-	Proactive          *bool
-	Enabled            *bool
+	Slug             *string
+	Name             *string
+	Avatar           *string
+	ClearAvatar      bool
+	Color            *string
+	Description      *string
+	Soul             *string
+	DmThreadID       *string
+	ClearDmThreadID  bool
+	Model            *string
+	ClearModel       bool
+	ReasoningEffort  *string
+	ClearEffort      bool
+	WorkspaceID      *string
+	ClearWorkspaceID bool
+	Permissions      map[string]string
+	ClearPermissions bool
+	DailyBudgetUsd   *float64
+	ClearDailyBudget bool
+	Proactive        *bool
+	Enabled          *bool
 }
 
 // JoinGroupInput adds/updates a bot's membership in a Team channel or external group.
@@ -203,8 +214,8 @@ var (
 	validPlatforms   = map[string]bool{"team": true, "telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true}
 	slugNonAlnumRE   = lazyre.New(`[^a-z0-9_-]+`)
 	slugCollapseRE   = lazyre.New(`[-_]{2,}`)
-	hexColorRE      = lazyre.New(`^#[0-9a-fA-F]{3,8}$`)
-	botColorPalette = []string{
+	hexColorRE       = lazyre.New(`^#[0-9a-fA-F]{3,8}$`)
+	botColorPalette  = []string{
 		"#1f1f23", "#52647a", "#527966", "#9a6374", "#a8844c", "#565e8a",
 		"#447478", "#735f84", "#a86452", "#7c6352", "#6b6b70", "#eceae4",
 	}
@@ -386,7 +397,7 @@ type Registry struct {
 	configDir string
 	// Trash moves a deleted bot's folder to the user's trash; nil, or an
 	// error from it (Windows has none), keeps it in bots/.deleted.
-	Trash func(path string) error
+	Trash     func(path string) error
 	stateFile string
 	// uiLang reports Settings → General → Language ("" when unread or "auto"):
 	// templates are instantiated in it so a bot created from a template is not

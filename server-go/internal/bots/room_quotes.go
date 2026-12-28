@@ -13,12 +13,15 @@ type RoomQuote struct {
 	ID string // the quoted message
 	// Kind, BotID, Name and Slug are its author, as in RoomLine; Kind is
 	// "" when that message is gone.
-	Kind  string
-	BotID string
-	Name  string
-	Slug  string
-	Text  string // the passage, on one line ("" = the message has no text)
-	Note  string // what the sender wrote under this passage
+	Kind       string
+	BotID      string
+	Name       string
+	Slug       string
+	DeviceID   string
+	DeviceName string
+	Remote     bool
+	Text       string // the passage, on one line ("" = the message has no text)
+	Note       string // what the sender wrote under this passage
 }
 
 // roomQuoteWidth is how much of a quoted passage the one-line forms show.
@@ -38,7 +41,8 @@ func (q RoomQuote) label(botID string) string {
 	if q.Kind == "" {
 		return "an earlier message"
 	}
-	return roomLineLabelFor(RoomLine{Kind: q.Kind, BotID: q.BotID, Name: q.Name, Slug: q.Slug}, botID)
+	return roomLineLabelFor(RoomLine{Kind: q.Kind, BotID: q.BotID, Name: q.Name, Slug: q.Slug,
+		DeviceID: q.DeviceID, DeviceName: q.DeviceName, Remote: q.Remote}, botID)
 }
 
 func (q RoomQuote) passage() string {

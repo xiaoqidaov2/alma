@@ -156,7 +156,10 @@ func botIMSenderOfMeta(ba api.BotAuthorMeta) botIMSender {
 	if ba.Color != nil {
 		color = *ba.Color
 	}
-	key := ba.BotID
+	key := ba.MemberKey
+	if key == "" {
+		key = ba.BotID
+	}
 	if key == "" {
 		key = ba.Slug
 	}

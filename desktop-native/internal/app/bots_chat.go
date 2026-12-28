@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -16,6 +17,15 @@ import (
 func (a *App) botAuthorBadge(c *ui.Context, p *theme.Palette, m *api.Message, streaming, last bool) {
 	if m.Role() != "assistant" {
 		return
+	}
+	if raw := m.Metadata.Extra["senderKind"]; len(raw) > 0 {
+		var kind string
+		if json.Unmarshal(raw, &kind) == nil && kind == "router" {
+			ui.Row(c.Key("bot-author-"+m.ID)).Padding(0, 13, 0, 13).Margin(0, 0, 3.25, 0).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, i18n.T("bots.room.router", "Router (小卡皮)")).FontSize(textXs).FontWeight(600).LineHeight(lhXs).TextColor(p.MutedForeground).Unselectable()
+			})
+			return
+		}
 	}
 	var ba api.BotAuthorMeta
 	if !m.Metadata.Get("botAuthor", &ba) || ba.Name == "" {
@@ -40,6 +50,9 @@ func (a *App) botAuthorBadge(c *ui.Context, p *theme.Palette, m *api.Message, st
 		}
 		if by != "" {
 			ui.Text(c, by).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).MaxLines(1).Ellipsis("…").Shrink(1).MinWidth(0).Unselectable()
+		}
+		if ba.Remote && ba.DeviceName != "" {
+			ui.Text(c, "· "+ba.DeviceName).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).MaxLines(1).Ellipsis("…").Shrink(1).MinWidth(0).Unselectable()
 		}
 	})
 }
@@ -218,13 +231,25 @@ func (a *App) botCapsuleAuthor(room *api.BotRoom, botID string) (api.BotAuthorMe
 		return botAuthorMetaOf(b), true
 	}
 	for _, m := range room.Members {
-		if m.BotID != botID {
+		if botRoomMemberKey(m) != botID && m.BotID != botID {
 			continue
 		}
 		color := m.Color
-		return api.BotAuthorMeta{BotID: m.BotID, Slug: m.Slug, Name: m.Name, Avatar: m.Avatar, Color: &color}, true
+		return api.BotAuthorMeta{
+			BotID: m.BotID, MemberKey: botRoomMemberKey(m), Slug: m.Slug, Name: m.Name, Avatar: m.Avatar,
+			Color: &color, DeviceID: m.DeviceID, DeviceName: m.DeviceName, Remote: m.Remote,
+		}, true
 	}
 	return api.BotAuthorMeta{}, false
+}
+
+// botRoomMemberKey is a member's stable identity inside a room: remote
+// members use deviceId+botId, local members their bot id.
+func botRoomMemberKey(m api.BotRoomMember) string {
+	if m.MemberKey != "" {
+		return m.MemberKey
+	}
+	return m.BotID
 }
 
 // botRoomBanner renders the multi-bot Room header, member roster, floor controls,
@@ -253,14 +278,15 @@ func (a *App) botRoomBanner(c *ui.Context, p *theme.Palette, ts *threadState) {
 			ui.Row(c).AlignItems(ui.Center).Gap(5.5).Wrap().Grow(1).MinWidth(0).Children(func() {
 				for _, m := range room.Members {
 					col := botReadableAccent(botAccentColor(m.Color, ui.Hex(botAvatarDefaultColor)), p)
-					isSpeaking := thinking[m.BotID]
+					key := botRoomMemberKey(m)
+					isSpeaking := thinking[key] || thinking[m.BotID]
 					bg := p.Muted.Alpha(.45)
 					border := p.Border.Alpha(.6)
 					if isSpeaking {
 						bg = p.Foreground.Alpha(.08)
 						border = col.Alpha(.75)
 					}
-					chip := ui.ButtonBase(c.Key("rm-mem-"+m.BotID)).Padding(2.5, 8).Gap(5).AlignItems(ui.Center).
+					chip := ui.ButtonBase(c.Key("rm-mem-"+key)).Padding(2.5, 8).Gap(5).AlignItems(ui.Center).
 						Radius(999).Border(1, border).Label(m.Name)
 					if chip.Hovered() {
 						bg = p.Foreground.Alpha(.08)
@@ -274,7 +300,7 @@ func (a *App) botRoomBanner(c *ui.Context, p *theme.Palette, ts *threadState) {
 						// A speaking bot's state is a pulsing dot on its avatar;
 						// the turn's clock and the spinner live in the capsule
 						// above the composer (botTypingBanner), one per turn.
-						av := ui.Box(c.Key("mem-av-"+m.BotID)).Size(16, 16).Shrink(0)
+						av := ui.Box(c.Key("mem-av-"+key)).Size(16, 16).Shrink(0)
 						av.Children(func() {
 							botAvatarLive(c.Key("av"), p, m.Avatar, m.Color, m.Slug, 16, botMemberMood(room, m, isSpeaking), "chip-"+room.ThreadID, false)
 							if isSpeaking {
@@ -282,6 +308,9 @@ func (a *App) botRoomBanner(c *ui.Context, p *theme.Palette, ts *threadState) {
 							}
 						})
 						label := m.Name
+						if m.Remote && m.DeviceName != "" {
+							label += " · " + m.DeviceName
+						}
 						label += botRoomRoleSuffix(room.Mode, m.Role)
 						ui.Text(c, label).FontSize(textXs).LineHeight(lhXs).TextColor(p.Foreground).Unselectable()
 						if runs := a.botRoomRuns(room, &m); runs != "" {

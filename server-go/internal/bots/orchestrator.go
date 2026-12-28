@@ -28,6 +28,13 @@ type BotRoomMemberView struct {
 	Role        string  `json:"role"` // lead | member | reviewer
 	Enabled     bool    `json:"enabled"`
 	JoinedAt    string  `json:"joinedAt"`
+	// Remote members are keyed by deviceId+botId; local members leave these
+	// empty (MemberKey falls back to BotID).
+	MemberKey  string `json:"memberKey,omitempty"`
+	DeviceID   string `json:"deviceId,omitempty"`
+	DeviceName string `json:"deviceName,omitempty"`
+	Remote     bool   `json:"remote,omitempty"`
+	Online     *bool  `json:"online,omitempty"`
 }
 
 // BotRoomRuntime is a Room's live state. Every member thinks on its own,
@@ -206,6 +213,12 @@ type Orchestrator struct {
 	bigSem     roomSem
 	triageSem  roomSem
 	pacer      *adaptivePacer
+
+	// Remote devices (room_remote.go): turns run on the member's computer,
+	// and presence tells the roster who is online.
+	remoteMu       sync.Mutex
+	remoteRunner   RemoteTurnRunner
+	remotePresence func(deviceID string) (online bool, known bool)
 }
 
 // NewOrchestrator constructs an Orchestrator with its own GoalBoard and TurnTokenStore.
@@ -404,6 +417,19 @@ func (o *Orchestrator) GetRoom(ctx context.Context, threadID string) (*BotRoomSu
 			Color: bot.Color, Description: bot.Description, Role: role,
 			Enabled: bot.Enabled, JoinedAt: m.joinedAt,
 		})
+	}
+	remoteMembers, err := o.listRemoteMembers(ctx, db, threadID)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range remoteMembers {
+		if o.remotePresence != nil {
+			if online, known := o.remotePresence(m.DeviceID); known {
+				v := online
+				m.Online = &v
+			}
+		}
+		r.Members = append(r.Members, m)
 	}
 	r.Goal, _ = o.Goals.GetActiveGoal(ctx, threadID)
 
@@ -1574,11 +1600,40 @@ func (o *Orchestrator) memberProfiles(ctx context.Context, room *BotRoomSummary)
 		if !m.Enabled {
 			continue
 		}
+		if m.Remote {
+			out = append(out, remoteBotProfile(m))
+			continue
+		}
 		if b, _ := o.Registry.GetBot(ctx, m.BotID); b != nil && b.Enabled {
 			out = append(out, *b)
 		}
 	}
 	return out
+}
+
+// remoteBotProfile is the synthetic local profile the orchestrator uses for
+// a member on another computer. Its ID is the composite member key, so it
+// never collides with a same-named local bot.
+func remoteBotProfile(m BotRoomMemberView) BotProfile {
+	id := m.MemberKey
+	if id == "" {
+		id = RemoteMemberKey(m.DeviceID, m.BotID)
+	}
+	return BotProfile{
+		ID: id, RemoteBotID: m.BotID, Slug: m.Slug, Name: m.Name, Avatar: m.Avatar,
+		Color: m.Color, Description: m.Description, Enabled: m.Enabled,
+		DeviceID: m.DeviceID, DeviceName: m.DeviceName, Remote: true,
+	}
+}
+
+func memberKeyFor(m BotRoomMemberView) string {
+	if m.Remote {
+		if m.MemberKey != "" {
+			return m.MemberKey
+		}
+		return RemoteMemberKey(m.DeviceID, m.BotID)
+	}
+	return m.BotID
 }
 
 func (o *Orchestrator) recordRoomSpend(ctx context.Context, threadID string, costUsd float64) {

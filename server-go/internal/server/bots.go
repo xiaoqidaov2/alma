@@ -82,6 +82,8 @@ func (s *Server) initBots(ths *threadshttp.Service, gen *toolgen.Service) {
 	host := &serverBotHost{s: s, ths: ths, gen: gen}
 	orch.Attach(host)
 	s.Bots = orch
+	s.Remote = newRoomRemoteService(s)
+	s.Remote.attach()
 
 	// Bots created from a template are instantiated in Settings → General →
 	// Language, so "+ 设计师" on a Chinese UI makes a 设计师 bot, not "Designer".
@@ -151,6 +153,8 @@ func (s *Server) initBots(ths *threadshttp.Service, gen *toolgen.Service) {
 			}
 		},
 	})
+	s.registerRoomRemoteRoutes(s.Registry)
+	s.registerRoomMessageRoutes(s.Registry)
 }
 
 // routineBot is cron.Service.Bot: the bot a routine's payload.botId names
@@ -1112,6 +1116,9 @@ func (h *serverBotHost) PostRoomMessage(ctx context.Context, threadID, text stri
 	if source != "" {
 		md.Set("source", source)
 	}
+	if source == "room-router" {
+		md.Set("senderKind", "router")
+	}
 	if botAuthor != nil {
 		ba := jsonx.NewObject()
 		ba.Set("botId", botAuthor.BotID)
@@ -1121,6 +1128,18 @@ func (h *serverBotHost) PostRoomMessage(ctx context.Context, threadID, text stri
 			ba.Set("avatar", *botAuthor.Avatar)
 		}
 		ba.Set("color", botAuthor.Color)
+		if botAuthor.MemberKey != "" {
+			ba.Set("memberKey", botAuthor.MemberKey)
+		}
+		if botAuthor.DeviceID != "" {
+			ba.Set("deviceId", botAuthor.DeviceID)
+		}
+		if botAuthor.DeviceName != "" {
+			ba.Set("deviceName", botAuthor.DeviceName)
+		}
+		if botAuthor.Remote {
+			ba.Set("remote", true)
+		}
 		stampBotRan(ctx, db, ba, botAuthor.Model)
 		md.Set("botAuthor", ba)
 	}
@@ -1316,7 +1335,7 @@ func (h *serverBotHost) RoomLog(ctx context.Context, threadID string, limit int)
 			}
 		}
 		for _, q := range threadshttp.QuotesOf(md) {
-			line.Quotes = append(line.Quotes, bots.RoomQuote{ID: q.MessageID, Text: q.Text, Note: q.Note, Kind: map[string]string{"user": "human"}[q.Role]})
+			line.Quotes = append(line.Quotes, bots.RoomQuote{ID: q.MessageID, Text: q.Text, Note: q.Note, Kind: map[string]string{"user": "human", "router": "router"}[q.Role]})
 		}
 		out = append(out, line)
 	}
@@ -1353,6 +1372,7 @@ func (h *serverBotHost) roomQuoteAuthors(ctx context.Context, db *sql.DB, thread
 				known[q.ID] = by // a message that is gone is looked for once
 			}
 			q.Kind, q.BotID, q.Name, q.Slug = by.Kind, by.BotID, by.Name, by.Slug
+			q.DeviceID, q.DeviceName, q.Remote = by.DeviceID, by.DeviceName, by.Remote
 		}
 	}
 }
@@ -1382,11 +1402,20 @@ func roomAuthor(msg, md *jsonx.Object) bots.RoomLine {
 	if md.Val("source") == "room-system" {
 		return bots.RoomLine{Kind: "system"}
 	}
+	if md.Val("senderKind") == "router" || md.Val("source") == "room-router" {
+		return bots.RoomLine{Kind: "router"}
+	}
 	line := bots.RoomLine{Kind: "bot"}
 	if ba, ok := jsonx.AsObject(md.Val("botAuthor")); ok {
 		line.BotID, _ = ba.Val("botId").(string)
 		line.Name, _ = ba.Val("name").(string)
 		line.Slug, _ = ba.Val("slug").(string)
+		line.DeviceID, _ = ba.Val("deviceId").(string)
+		line.DeviceName, _ = ba.Val("deviceName").(string)
+		line.Remote = jsonx.Truthy(ba.Val("remote"))
+		if mk, _ := ba.Val("memberKey").(string); mk != "" {
+			line.BotID = mk
+		}
 	}
 	if line.BotID == "" {
 		line.BotID, line.Name, line.Slug = bots.DefaultBotID, "Alma", "alma"

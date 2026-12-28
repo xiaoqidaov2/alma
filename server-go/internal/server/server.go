@@ -266,6 +266,7 @@ type Server struct {
 	Activity      *activity.Service               // the activity-recorder routes (B34, B87a)
 	Personal      *personal.Service               // the personal agent: state.json, its routes and turn hooks (B86)
 	Bots          *bots.Orchestrator              // multi-bot personal agents, Bot Rooms, Goal Blackboards, group memberships
+	Remote        *roomRemoteService              // stage 2: remote room members, access connections, peer turns
 	turnBots      turnBotMap                      // active bot identity bound to an in-flight thread turn
 	lanes         botlane.Set                     // the bot rooms' hidden lane threads, which no client hears of
 	sideChats     botlane.Set                     // the chats beside coding agents' sessions, which no client lists (sidechat)
@@ -692,8 +693,8 @@ func New(cfg Config) *Server {
 		s.TeamHost.ThreadEvent(frame) // G283: the members, while Node is idle
 		s.idleThreadHookEvent(frame)  // file-based thread.created/deleted while Node is idle
 	}
-	s.Threads.HiddenThread = s.lanes.Has       // after OnBroadcast: the orchestrator above hears a lane, no client does
-	s.Threads.LiveRooms = func() []string {    // a room's members think in their lanes: it has no turn of its own
+	s.Threads.HiddenThread = s.lanes.Has    // after OnBroadcast: the orchestrator above hears a lane, no client does
+	s.Threads.LiveRooms = func() []string { // a room's members think in their lanes: it has no turn of its own
 		if s.Bots == nil {
 			return nil
 		}
@@ -1565,6 +1566,11 @@ func New(cfg Config) *Server {
 			Questions: s.Questions,
 			Approvals: s.Approvals,
 			Pushed:    pushed,
+			OnPeer: func(pf mobilerelay.PeerFrame) {
+				if s.Remote != nil {
+					s.Remote.handlePeerFrame(pf)
+				}
+			},
 		})
 		if relaySyncOn(r) {
 			s.RelaySync = s.newRelaySyncer(cfg.PublicPort) // G37: relay.go
@@ -1839,7 +1845,7 @@ func New(cfg Config) *Server {
 			return true
 		}
 	}
-	ths.IdleGauge = s.idleGauge           // G23: g23_gauge.go
+	ths.IdleGauge = s.idleGauge // G23: g23_gauge.go
 	if s.ACP != nil {
 		ths.ACPLiveContext = s.ACP.LiveContextUsage
 	}

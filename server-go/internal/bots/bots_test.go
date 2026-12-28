@@ -603,12 +603,23 @@ func (f *fakeHost) PostRoomMessage(_ context.Context, threadID, text string, aut
 	if source == "room-system" {
 		kind = "system"
 	}
-	slug := ""
+	if source == "room-router" {
+		kind = "router"
+	}
+	line := RoomLine{ID: id, Kind: kind, BotID: bid, Text: text, Seq: f.seq + 1, At: time.Now()}
 	if author != nil {
-		slug = author.Slug
+		line.Name, line.Slug = author.Slug, author.Slug
+		if author.Remote {
+			line.Name = author.Name
+			line.Remote = true
+			line.DeviceID, line.DeviceName = author.DeviceID, author.DeviceName
+			if author.MemberKey != "" {
+				line.BotID = author.MemberKey
+			}
+		}
 	}
 	f.seq++
-	f.log = append(f.log, RoomLine{ID: id, Kind: kind, BotID: bid, Name: slug, Slug: slug, Text: text, Seq: f.seq, At: time.Now()})
+	f.log = append(f.log, line)
 	return id
 }
 

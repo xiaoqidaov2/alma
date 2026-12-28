@@ -488,14 +488,20 @@ func (o *Orchestrator) syncRoomGenerating(roomID string) {
 	data := map[string]any{"id": roomID, "isGenerating": active}
 	switch {
 	case active && lead != "":
-		if b, _ := o.Registry.GetBot(ctx, lead); b != nil {
-			a := o.Registry.AuthorOf(b)
+		if b := o.roomMemberProfile(ctx, roomID, lead); b != nil {
+			a := authorForBot(b, "")
 			author := map[string]any{"botId": a.BotID, "slug": a.Slug, "name": a.Name}
 			if a.Avatar != nil {
 				author["avatar"] = *a.Avatar
 			}
 			if a.Color != "" {
 				author["color"] = a.Color
+			}
+			if a.Remote {
+				author["memberKey"] = a.MemberKey
+				author["deviceId"] = a.DeviceID
+				author["deviceName"] = a.DeviceName
+				author["remote"] = true
 			}
 			data["botAuthor"] = author
 		}
@@ -976,7 +982,14 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 	if !roomHasMember(room, r.botID) {
 		return
 	}
-	bot, _ := o.Registry.GetBot(ctx, r.botID)
+	var bot *BotProfile
+	for _, b := range o.memberProfiles(ctx, room) {
+		if b.ID == r.botID {
+			p := b
+			bot = &p
+			break
+		}
+	}
 	if bot == nil || !bot.Enabled {
 		return
 	}
@@ -997,7 +1010,7 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 		return
 	}
 	st := o.roomStateLocked(r.room)
-	seen, resumed := r.seen, r.resumed
+	seen, resumed, fresh := r.seen, r.resumed, r.fresh
 	directed := maps2Clone(st.directed)
 	humanAt := st.humanAt
 	o.mu.Unlock()
@@ -1019,6 +1032,10 @@ func (o *Orchestrator) runLane(ctx context.Context, r *roomRunner) {
 		if why != "empty-inbox" {
 			stdlog.Printf("[Room] %s in %s: stays quiet (%s)", bot.Slug, r.room, why)
 		}
+		return
+	}
+	if bot.Remote {
+		o.runRemoteLane(ctx, host, r, room, bot, note, log, seen, fresh, resumed)
 		return
 	}
 	if o.Registry.IsOverBudget(bot) {
@@ -1363,7 +1380,7 @@ func maps2Clone(m map[string][]string) map[string][]string {
 
 func roomHasMember(room *BotRoomSummary, botID string) bool {
 	for _, m := range room.Members {
-		if m.BotID == botID && m.Enabled {
+		if memberKeyFor(m) == botID && m.Enabled {
 			return true
 		}
 	}
@@ -1849,8 +1866,7 @@ func (o *Orchestrator) commitLane(ctx context.Context, host RoomHost, r *roomRun
 			return nil
 		}
 	}
-	author := o.Registry.AuthorOf(bot)
-	author.Model = model
+	author := authorForBot(bot, model)
 	msgID := host.PostRoomMessage(context.WithoutCancel(ctx), room.ThreadID, text, &author, nil, "bot-room")
 	o.mu.Lock()
 	r.held = 0
@@ -1928,7 +1944,7 @@ func (o *Orchestrator) roomBudgetSpent(ctx context.Context, host RoomHost, roomI
 func roomRepeatOf(log []RoomLine, botID, text string) (RoomLine, bool) {
 	for i := len(log) - 1; i >= 0; i-- {
 		l := log[i]
-		if l.Kind != "bot" || l.BotID == botID {
+		if !roomIsAgentKind(l.Kind) || (l.Kind == "bot" && l.BotID == botID) {
 			continue
 		}
 		if strings.TrimSpace(l.Text) == text {
@@ -2086,7 +2102,7 @@ func roomDelta(room *BotRoomSummary, bot *BotProfile, log []RoomLine, seen int64
 		if h := lastHumanIndex(log); h >= 0 && log[h].Seq <= seen {
 			shownBots := 0
 			for _, l := range lines {
-				if l.Kind == "bot" {
+				if roomIsAgentKind(l.Kind) {
 					shownBots++
 				}
 			}
@@ -2223,8 +2239,10 @@ Your ONE job is to keep NOISE off the big brain — that is ALL you suppress. De
 
 - When unsure, choose actionable=true. Err toward engaging; never leave a human hanging. You only GATE here — the big brain decides who replies, how, and how briefly by reading the room itself, so you don't need to.
 
-Reply ONLY as strict JSON: {"actionable": boolean, "reason": "short factual reason", "promptNote": "one sentence telling the main brain what's needed (e.g. 'the owner's relay is still going — post the next character')"}.
-Output ONLY the JSON object — no markdown fences, no text before or after. Keep "reason" to ONE short sentence.`, name)
+	Reply ONLY as strict JSON: {"actionable": boolean, "reason": "short factual reason", "promptNote": "one sentence telling the main brain what's needed (e.g. 'the owner's relay is still going — post the next character')"}.
+Output ONLY the JSON object — no markdown fences, no text before or after. Keep "reason" to ONE short sentence.
+
+A message labelled [Router (小卡皮)] is from the cloud router/agent, NOT the human owner. Do not count it as human attention or a human directive; engage only when it directly asks you to act or answer.`, name)
 }
 
 // roomHumanActive: the owner spoke in the room within the active window.
@@ -2251,10 +2269,10 @@ func directedAway(l RoomLine, botID string, directed map[string][]string) bool {
 func roomCaller(room *BotRoomSummary, botID string, unread []RoomLine) string {
 	members := make([]BotProfile, 0, len(room.Members))
 	for _, m := range room.Members {
-		members = append(members, BotProfile{ID: m.BotID, Name: m.Name, Slug: m.Slug, Enabled: true})
+		members = append(members, BotProfile{ID: memberKeyFor(m), Name: m.Name, Slug: m.Slug, Enabled: true})
 	}
 	for _, l := range slices.Backward(unread) {
-		if l.Kind != "bot" || l.BotID == botID || mentionsAll(l.Text, members) {
+		if !roomIsAgentKind(l.Kind) || (l.Kind == "bot" && l.BotID == botID) || mentionsAll(l.Text, members) {
 			continue
 		}
 		if slices.Contains(botIDs(ExtractMentionedBots(l.Text, members, "", len(members), false)), botID) {
@@ -2278,7 +2296,7 @@ func (o *Orchestrator) roomTriageGate(ctx context.Context, host RoomHost, room *
 		switch {
 		case l.Kind == "human" && !directedAway(l, bot.ID, directed):
 			human, news = true, true
-		case l.Kind == "bot":
+		case roomIsAgentKind(l.Kind):
 			news = true
 		}
 	}
@@ -2341,7 +2359,7 @@ func (o *Orchestrator) roomTriageInput(ctx context.Context, room *BotRoomSummary
 		if to, ok := directed[l.ID]; ok && l.Kind == "human" {
 			var slugs []string
 			for _, m := range room.Members {
-				if slices.Contains(to, m.BotID) {
+				if slices.Contains(to, memberKeyFor(m)) {
 					slugs = append(slugs, "@"+m.Slug)
 				}
 			}

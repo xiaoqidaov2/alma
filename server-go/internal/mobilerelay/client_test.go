@@ -235,7 +235,7 @@ func TestClientRegistersAndConnects(t *testing.T) {
 		t.Fatalf("th %s", a.th)
 	}
 	m := a.next(t)
-	if !m.text || string(m.data) != `{"t":"register","tokenHash":"`+sha("plain-code")+`","name":"Box","key":"rk","proto":3}` {
+	if !m.text || string(m.data) != `{"t":"register","tokenHash":"`+sha("plain-code")+`","name":"Box","device":"Box","key":"rk","proto":3}` {
 		t.Fatalf("register %s", m.data)
 	}
 	if c.Status().State != "connecting" {
@@ -259,7 +259,7 @@ func TestClientE2ETokenHashAndDefaultName(t *testing.T) {
 		t.Fatalf("th %s", a.th)
 	}
 	reg := a.nextJSON(t, "register")
-	if reg.Val("name") != "Alma Desktop" || reg.Has("key") {
+	if reg.Val("name") != "Alma Desktop" || reg.Val("device") != "Alma Desktop" || reg.Has("key") {
 		t.Fatalf("register %s", jsonx.Marshal(reg))
 	}
 }

@@ -1,0 +1,329 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yetone/alma/server-go/internal/bots"
+	"github.com/yetone/alma/server-go/internal/mobilerelay"
+	"github.com/yetone/alma/server-go/internal/roomremote"
+)
+
+// roomPeer is the subset of *mobilerelay.Client used for remote rooms. Tests
+// substitute a fake to prove offline/ack behavior without a real relay.
+type roomPeer interface {
+	SendPeer(ctx context.Context, to, id, payload string) error
+	DeviceID() string
+	DeviceLabel() string
+	ServerURL() string
+	Presence(ctx context.Context) ([]mobilerelay.PresenceAgent, error)
+}
+
+type roomRemoteService struct {
+	s     *Server
+	store *roomremote.Store
+	queue *roomremote.TurnQueue
+
+	peerMu   sync.Mutex
+	peerFunc func() roomPeer
+
+	pendingMu sync.Mutex
+	turnWait  map[string]chan roomremote.TurnResult
+	joinWait  map[string]chan roomremote.JoinResult
+
+	presenceMu sync.RWMutex
+	presence   map[string]bool
+}
+
+func newRoomRemoteService(s *Server) *roomRemoteService {
+	svc := &roomRemoteService{
+		s:        s,
+		turnWait: map[string]chan roomremote.TurnResult{},
+		joinWait: map[string]chan roomremote.JoinResult{},
+		presence: map[string]bool{},
+	}
+	svc.store = &roomremote.Store{DB: func() *sql.DB { return s.DB() }}
+	svc.peerFunc = func() roomPeer {
+		if s.Relay == nil {
+			return nil
+		}
+		c := s.Relay.Main()
+		if c == nil {
+			return nil
+		}
+		return c
+	}
+	svc.queue = roomremote.NewTurnQueue(roomremote.TurnQueueConfig{
+		LeaseTTL: 10 * time.Minute,
+		Execute:  svc.executeLocalTurn,
+	})
+	return svc
+}
+
+func (svc *roomRemoteService) attach() {
+	if svc.s.Bots == nil {
+		return
+	}
+	svc.s.Bots.SetRemoteRunner(svc)
+	svc.s.Bots.SetRemotePresence(svc.online)
+}
+
+func (svc *roomRemoteService) db(ctx context.Context) (*sql.DB, error) {
+	svc.s.openDB()
+	db := svc.s.DB()
+	if db == nil {
+		return nil, errors.New("database unavailable")
+	}
+	if err := bots.EnsureTables(ctx, db); err != nil {
+		return nil, err
+	}
+	if err := roomremote.EnsureTables(ctx, db); err != nil {
+		return nil, err
+	}
+	return db, nil
+}
+
+func (svc *roomRemoteService) peer() roomPeer {
+	svc.peerMu.Lock()
+	fn := svc.peerFunc
+	svc.peerMu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+func (svc *roomRemoteService) setPeer(p roomPeer) {
+	svc.peerMu.Lock()
+	svc.peerFunc = func() roomPeer { return p }
+	svc.peerMu.Unlock()
+}
+
+func peerFrameID(prefix string) string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return prefix + "-" + hex.EncodeToString(b)
+}
+
+func (svc *roomRemoteService) sendPeerPayload(ctx context.Context, to, prefix string, v any) error {
+	p := svc.peer()
+	if p == nil {
+		return mobilerelay.ErrPeerOffline
+	}
+	data, err := roomremote.EncodePeer(v)
+	if err != nil {
+		return err
+	}
+	return p.SendPeer(ctx, to, peerFrameID(prefix), string(data))
+}
+
+func (svc *roomRemoteService) online(deviceID string) (bool, bool) {
+	svc.presenceMu.RLock()
+	defer svc.presenceMu.RUnlock()
+	on, ok := svc.presence[deviceID]
+	return on, ok
+}
+
+func (svc *roomRemoteService) refreshPresence(ctx context.Context) ([]mobilerelay.PresenceAgent, error) {
+	p := svc.peer()
+	if p == nil {
+		return nil, mobilerelay.ErrPeerOffline
+	}
+	agents, err := p.Presence(ctx)
+	if err != nil {
+		return nil, err
+	}
+	svc.presenceMu.Lock()
+	for _, a := range agents {
+		svc.presence[a.ID] = a.Online
+	}
+	svc.presenceMu.Unlock()
+	return agents, nil
+}
+
+func (svc *roomRemoteService) identity() map[string]any {
+	p := svc.peer()
+	out := map[string]any{"deviceId": "", "deviceName": "", "relayUrl": "", "connected": false}
+	if p == nil {
+		return out
+	}
+	out["deviceId"] = p.DeviceID()
+	out["deviceName"] = p.DeviceLabel()
+	out["device"] = p.DeviceLabel()
+	out["relayUrl"] = p.ServerURL()
+	out["connected"] = true
+	return out
+}
+
+// CreateConnection mints a room access link for another computer.
+func (svc *roomRemoteService) CreateConnection(ctx context.Context, roomID, label string, ttl time.Duration) (*roomremote.CreatedConnection, error) {
+	if svc.s.Bots == nil || !svc.s.Bots.IsRoom(ctx, roomID) {
+		return nil, errors.New("Bot room not found")
+	}
+	p := svc.peer()
+	if p == nil {
+		return nil, errors.New("remote relay is not configured")
+	}
+	if _, err := svc.db(ctx); err != nil {
+		return nil, err
+	}
+	return svc.store.Create(ctx, roomID, label, ttl, p.ServerURL(), p.DeviceID())
+}
+
+func (svc *roomRemoteService) ListConnections(ctx context.Context, roomID string) ([]roomremote.Connection, error) {
+	if _, err := svc.db(ctx); err != nil {
+		return nil, err
+	}
+	return svc.store.List(ctx, roomID)
+}
+
+func (svc *roomRemoteService) RevokeConnection(ctx context.Context, roomID, id string) (*roomremote.Connection, error) {
+	if _, err := svc.db(ctx); err != nil {
+		return nil, err
+	}
+	return svc.store.Revoke(ctx, roomID, id)
+}
+
+// JoinConnection sends a join request over the relay to the link's host and
+// waits for its answer. Offline fails immediately, never a fake join.
+func (svc *roomRemoteService) JoinConnection(ctx context.Context, rawLink string) (*roomremote.JoinResult, error) {
+	link, err := roomremote.ParseJoinLink(rawLink)
+	if err != nil {
+		return nil, err
+	}
+	p := svc.peer()
+	if p == nil {
+		return nil, mobilerelay.ErrPeerOffline
+	}
+	if link.HostDeviceID == p.DeviceID() {
+		return nil, errors.New("cannot join a room on this same device")
+	}
+	if _, err := svc.db(ctx); err != nil {
+		return nil, err
+	}
+	botsList, err := svc.s.Bots.Registry.ListBots(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	roster := make([]roomremote.RemoteBot, 0, len(botsList))
+	for _, b := range botsList {
+		if !b.Enabled {
+			continue
+		}
+		roster = append(roster, roomremote.RemoteBot{
+			BotID: b.ID, Slug: b.Slug, Name: b.Name, Avatar: b.Avatar,
+			Color: b.Color, Description: b.Description, Enabled: true,
+		})
+	}
+	reqID := peerFrameID("join")
+	req := roomremote.JoinRequest{
+		V: roomremote.ProtocolVersion, Kind: roomremote.KindRoomJoin, RequestID: reqID,
+		Code: link.Code, RoomID: link.RoomThreadID, DeviceName: p.DeviceLabel(), Bots: roster,
+	}
+	wait := make(chan roomremote.JoinResult, 1)
+	svc.pendingMu.Lock()
+	svc.joinWait[reqID] = wait
+	svc.pendingMu.Unlock()
+	defer func() {
+		svc.pendingMu.Lock()
+		delete(svc.joinWait, reqID)
+		svc.pendingMu.Unlock()
+	}()
+	if err := svc.sendPeerPayload(ctx, link.HostDeviceID, "join", req); err != nil {
+		return nil, err
+	}
+	timer := time.NewTimer(20 * time.Second)
+	defer timer.Stop()
+	select {
+	case res := <-wait:
+		if !res.OK {
+			return &res, errors.New(res.Error)
+		}
+		return &res, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, fmt.Errorf("%w: join result timeout", mobilerelay.ErrPeerOffline)
+	}
+}
+
+// handlePeerFrame is called on the relay reader goroutine; it must not block
+// on SendPeer, which waits for the reader to see peerack.
+func (svc *roomRemoteService) handlePeerFrame(pf mobilerelay.PeerFrame) {
+	go svc.handlePeer(pf)
+}
+
+func (svc *roomRemoteService) handlePeer(pf mobilerelay.PeerFrame) {
+	if strings.TrimSpace(pf.From) == "" {
+		return
+	}
+	svc.presenceMu.Lock()
+	svc.presence[pf.From] = true
+	svc.presenceMu.Unlock()
+	payload := pf.S
+	if payload == "" && pf.B != "" {
+		payload = pf.B
+	}
+	env, err := roomremote.DecodeEnvelope([]byte(payload))
+	if err != nil {
+		log.Printf("[room-remote] peer %s: bad payload: %v", pf.From, err)
+		return
+	}
+	switch env.Kind {
+	case roomremote.KindRoomTurn:
+		svc.handleIncomingTurn(pf, []byte(payload))
+	case roomremote.KindRoomTurnResult:
+		var res roomremote.TurnResult
+		if roomremote.DecodePeer([]byte(payload), &res) == nil {
+			svc.resolveTurn(res)
+		}
+	case roomremote.KindRoomJoin:
+		svc.handleIncomingJoin(pf, []byte(payload))
+	case roomremote.KindRoomJoinResult:
+		var res roomremote.JoinResult
+		if roomremote.DecodePeer([]byte(payload), &res) == nil {
+			svc.resolveJoin(res)
+		}
+	case roomremote.KindRoomMessage:
+		var msg roomremote.RouterMessage
+		if roomremote.DecodePeer([]byte(payload), &msg) == nil && svc.s.Bots != nil {
+			if _, err := svc.s.Bots.OnRouterMessage(context.Background(), msg.RoomID, msg.Text); err != nil {
+				log.Printf("[room-remote] router message from %s: %v", pf.From, err)
+			}
+		}
+	}
+}
+
+func (svc *roomRemoteService) resolveTurn(res roomremote.TurnResult) {
+	svc.pendingMu.Lock()
+	ch := svc.turnWait[res.RequestID]
+	delete(svc.turnWait, res.RequestID)
+	svc.pendingMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- res:
+		default:
+		}
+	}
+}
+
+func (svc *roomRemoteService) resolveJoin(res roomremote.JoinResult) {
+	svc.pendingMu.Lock()
+	ch := svc.joinWait[res.RequestID]
+	delete(svc.joinWait, res.RequestID)
+	svc.pendingMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- res:
+		default:
+		}
+	}
+}

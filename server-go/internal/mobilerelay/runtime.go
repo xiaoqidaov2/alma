@@ -48,6 +48,8 @@ type RuntimeConfig struct {
 	// Pushed takes the relay's answers to push frames (G37b: Go's
 	// mobilepush.Sender); nil hands them to Node's mobilePush.
 	Pushed func(frame *jsonx.Object)
+	// OnPeer receives relay-forwarded peer frames (stage 2 room dispatch).
+	OnPeer func(PeerFrame)
 	timing *timing
 }
 
@@ -132,10 +134,16 @@ func (rt *Runtime) Apply(config *jsonx.Object) {
 		return
 	}
 	str := func(k string) string { s, _ := config.Val(k).(string); return s }
+	device := str("device")
+	if device == "" {
+		device = str("deviceName")
+	}
 	base := ClientConfig{
 		ServerURL:       str("serverUrl"),
 		RegistrationKey: str("registrationKey"),
 		DeviceName:      str("deviceName"),
+		Device:          device,
+		OnPeer:          rt.cfg.OnPeer,
 		LocalAddr:       rt.cfg.LocalAddr,
 		Host:            rt.host,
 		Phone:           true, // the paired phones' relay

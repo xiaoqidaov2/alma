@@ -16,6 +16,11 @@ type BotAuthorMeta struct {
 	Name   string  `json:"name"`
 	Avatar *string `json:"avatar,omitempty"`
 	Color  *string `json:"color,omitempty"`
+	// Remote room member identity (deviceId+botId in MemberKey).
+	MemberKey  string `json:"memberKey,omitempty"`
+	DeviceID   string `json:"deviceId,omitempty"`
+	DeviceName string `json:"deviceName,omitempty"`
+	Remote     bool   `json:"remote,omitempty"`
 
 	// What the reply was written with, on a message whose turn is known:
 	// "provider:model", that model's name, and the harness it ran in.
@@ -113,6 +118,13 @@ type BotRoomMember struct {
 	Description string  `json:"description"`
 	Role        string  `json:"role"` // lead | member | reviewer
 	Enabled     bool    `json:"enabled"`
+	// Remote members carry their device and composite key; local members
+	// leave MemberKey empty (it falls back to BotID).
+	MemberKey  string `json:"memberKey,omitempty"`
+	DeviceID   string `json:"deviceId,omitempty"`
+	DeviceName string `json:"deviceName,omitempty"`
+	Remote     bool   `json:"remote,omitempty"`
+	Online     *bool  `json:"online,omitempty"`
 }
 
 // BotGoalDecision is one key decision logged on the room's Goal Blackboard.
