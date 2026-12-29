@@ -128,3 +128,15 @@ func TestBotsAndRoomsWireContracts(t *testing.T) {
 		t.Fatalf("ListGroupTargets: %v %+v", err, gt)
 	}
 }
+
+func TestBotRoomParticipantsDecode(t *testing.T) {
+	var room BotRoom
+	raw := []byte(`{"threadId":"th1","title":"指挥部","mode":"group","members":[],"participants":[{"kind":"owner","name":"Owner (User)","online":true},{"kind":"router","name":"Router (小卡皮)","online":false}],"runtime":{"queuedBotIds":[],"thinkingBotIds":[],"speakingBotIds":[],"consecutiveBotTurns":0}}`)
+	if err := json.Unmarshal(raw, &room); err != nil {
+		t.Fatalf("decode room: %v", err)
+	}
+	if len(room.Participants) != 2 || room.Participants[0].Kind != "owner" || !room.Participants[0].Online ||
+		room.Participants[1].Kind != "router" || room.Participants[1].Name != "Router (小卡皮)" || room.Participants[1].Online {
+		t.Fatalf("unexpected participants: %+v", room.Participants)
+	}
+}

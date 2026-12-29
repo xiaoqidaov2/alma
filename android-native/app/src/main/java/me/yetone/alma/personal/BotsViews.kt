@@ -194,7 +194,10 @@ fun BotAuthorHeader(author: BotAuthorMeta, modifier: Modifier = Modifier, mood: 
     ) {
         BotAvatarCircle(avatar = author.avatar, colorHex = author.color, size = 20.dp, seed = seed, mood = mood)
         T(author.name, IosFont.footnote.copy(fontWeight = FontWeight.SemiBold), tint, maxLines = 1)
-        T(author.ran ?: "@${author.slug}", IosFont.caption2, Theme.Text.tertiary, maxLines = 1)
+        T(
+            listOfNotNull(author.deviceName, author.ran ?: "@${author.slug}").joinToString(" · "),
+            IosFont.caption2, Theme.Text.tertiary, maxLines = 1,
+        )
     }
 }
 
@@ -339,6 +342,7 @@ fun BotRoomBannerView(app: AppModel, room: BotRoom, modifier: Modifier = Modifie
     val scope = rememberCoroutineScope()
     var expandedGoal by remember { mutableStateOf(false) }
     var showMembers by remember { mutableStateOf(false) }
+    var modelMember by remember { mutableStateOf<BotRoomMember?>(null) }
     var showGoalEditor by remember { mutableStateOf(false) }
     var showTaskEditor by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -346,7 +350,9 @@ fun BotRoomBannerView(app: AppModel, room: BotRoom, modifier: Modifier = Modifie
     // Who is speaking: the chip carries a pulsing dot, and the capsule above
     // the composer carries the turn's name and timer.
     // Every member thinking now: they think at once, and each chip pulses.
-    val thinkingIds = app.bots.thinkingBots(room.threadId).map { it.botId }.toSet()
+    // device+bot keys: both helpers are botId `alma`, and a botId set
+    // would light both chips for either one's turn (T-422).
+    val thinkingKeys = app.bots.thinkingBots(room.threadId).map { it.key }.toSet()
 
     fun runAction(block: suspend () -> Unit) {
         val api = app.api ?: return
@@ -384,12 +390,27 @@ fun BotRoomBannerView(app: AppModel, room: BotRoom, modifier: Modifier = Modifie
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                room.participants.forEach { seat ->
+                    Row(
+                        Modifier.clip(CircleShape)
+                            .background(Theme.Text.primary.copy(alpha = 0.05f))
+                            .border(0.5.dp, Theme.Palette.border, CircleShape)
+                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(if (seat.online) Theme.accent else Sys.secondaryLabel))
+                        T(seat.name, IosFont.caption2.copy(fontWeight = FontWeight.Medium), Theme.Text.primary, maxLines = 1)
+                    }
+                }
                 room.members.forEach { m ->
-                    val isSpeaking = m.botId in thinkingIds
+                    val isSpeaking = m.key in thinkingKeys
                     val tint = botReadableTint(m.color)
                     Row(
                         Modifier
                             .clip(CircleShape)
+                            .clickable { Haptics.selection(); modelMember = m }
+                            .semantics { contentDescription = "${m.name} model" }
                             .background(Theme.Text.primary.copy(alpha = if (isSpeaking) 0.08f else 0.05f))
                             .border(
                                 if (isSpeaking) 1.dp else 0.5.dp,
@@ -408,7 +429,12 @@ fun BotRoomBannerView(app: AppModel, room: BotRoom, modifier: Modifier = Modifie
                                 }
                             }
                         }
-                        T("@${m.slug}", IosFont.caption2.copy(fontWeight = if (isSpeaking) FontWeight.SemiBold else FontWeight.Medium), if (isSpeaking) tint else Theme.Text.primary, maxLines = 1)
+                        T(m.name, IosFont.caption2.copy(fontWeight = if (isSpeaking) FontWeight.SemiBold else FontWeight.Medium), if (isSpeaking) tint else Theme.Text.primary, maxLines = 1)
+                        // Where it runs and what it runs on, for every
+                        // member — Remote is host-relative, so the host
+                        // member used to show neither (T-422).
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(if (m.online == true) Theme.accent else Sys.secondaryLabel))
+                        T(botMemberCaption(m), sysFont(9, FontWeight.Medium), Sys.secondaryLabel, maxLines = 1)
                         // A group chat has no roles; old lead rooms keep theirs.
                         if (room.mode != "group" && m.role == "lead") {
                             T("Lead", sysFont(9, FontWeight.SemiBold), tint, maxLines = 1)
@@ -586,6 +612,9 @@ fun BotRoomBannerView(app: AppModel, room: BotRoom, modifier: Modifier = Modifie
     if (showMembers) {
         RoomMembersSheet(app, room) { showMembers = false }
     }
+    modelMember?.let { member ->
+        BotMemberModelSheet(app, room, member) { modelMember = null }
+    }
     if (showGoalEditor) {
         RoomGoalEditorSheet(app, room) { showGoalEditor = false }
     }
@@ -600,7 +629,10 @@ private fun RoomMembersSheet(app: AppModel, room: BotRoom, onDismiss: () -> Unit
     var role by remember { mutableStateOf("member") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val memberIds = remember(room.members) { room.members.map { it.botId }.toSet() }
+    var modelMember by remember { mutableStateOf<BotRoomMember?>(null) }
+    // Only this machine's own members block adding a local bot: a remote
+    // `alma` is not the local `alma` (T-422).
+    val memberIds = remember(room.members) { room.members.filter { !it.remote }.map { it.botId }.toSet() }
     val available = app.bots.bots.filter { it.enabled && it.id !in memberIds }
     var creating by remember { mutableStateOf(false) }
     val roomModel = remember(room.threadId) { app.threadModel(room.threadId) }.thread?.model
@@ -622,18 +654,14 @@ private fun RoomMembersSheet(app: AppModel, room: BotRoom, onDismiss: () -> Unit
         }
     }
 
-    fun caption(m: BotRoomMember): String {
-        val key = BotRoomModels.key(
-            bot = app.bots.bots.firstOrNull { it.id == m.botId }?.model,
-            room = roomModel,
-            fallback = app.settings.defaultModel,
-        )
-        return BotRoomModels.caption(
-            slug = m.slug,
-            role = if (room.mode == "group") null else botRoleLabel(m.role),
-            model = BotRoomModels.runs(m.name, key, app.models),
-        )
-    }
+    // A member's own device and pick only. Looking the bot up in this
+    // phone's list by botId dressed both `alma`s in the same model.
+    fun caption(m: BotRoomMember): String =
+        listOfNotNull(
+            "@${m.slug}",
+            if (room.mode == "group") null else botRoleLabel(m.role),
+            botMemberCaption(m),
+        ).joinToString(" · ")
 
     // What a bot not in the room yet would run on here.
     fun caption(b: BotProfile): String {
@@ -652,7 +680,7 @@ private fun RoomMembersSheet(app: AppModel, room: BotRoom, onDismiss: () -> Unit
                 }
                 IosSection(header = "Current Members") {
                     room.members.forEachIndexed { idx, m ->
-                        IosRow(separator = idx < room.members.lastIndex) {
+                        IosRow(separator = idx < room.members.lastIndex, onClick = { modelMember = m }) {
                             BotAvatarCircle(avatar = m.avatar, colorHex = m.color, size = 28.dp, seed = m.slug)
                             Spacer(Modifier.width(10.dp))
                             Column(Modifier.weight(1f)) {
@@ -714,6 +742,9 @@ private fun RoomMembersSheet(app: AppModel, room: BotRoom, onDismiss: () -> Unit
                 trailing = { NavTextButton("Done") { onDismiss() } },
             )
         }
+    }
+    modelMember?.let { member ->
+        BotMemberModelSheet(app, room, member) { modelMember = null }
     }
     if (creating) {
         val sheet = rememberSheetState()
@@ -999,6 +1030,7 @@ private fun BotsDirectoryRoot(
     var errorText by remember { mutableStateOf<String?>(null) }
     var pendingDelete by remember { mutableStateOf<BotProfile?>(null) }
     var ordering by remember { mutableStateOf(false) }
+    var modelMember by remember { mutableStateOf<Pair<BotRoom, BotRoomMember>?>(null) }
 
     LaunchedEffect(app.api) {
         app.bots.refresh(app.api)
@@ -1167,6 +1199,33 @@ private fun BotsDirectoryRoot(
                 }
             }
 
+            // Every room member with its device and model, tappable to
+            // pick from that member's own machine — the settings entry
+            // desktop has, so a remote bot is findable here and editing a
+            // local bot is never mistaken for editing it (T-421/T-425).
+            val roomMembers = app.bots.rooms.flatMap { room -> room.members.map { room to it } }
+            if (roomMembers.isNotEmpty()) {
+                IosSection(
+                    header = "Room Members & Models",
+                    footer = "Each member runs on its own machine with its own models and quota. Tap one to pick its model from that machine's list.",
+                ) {
+                    roomMembers.forEachIndexed { idx, (room, m) ->
+                        IosRow(
+                            separator = idx < roomMembers.lastIndex,
+                            onClick = { modelMember = room to m },
+                        ) {
+                            BotAvatarCircle(avatar = m.avatar, colorHex = m.color, size = 28.dp, seed = m.slug)
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                T(m.name, IosFont.body, Theme.Text.primary, maxLines = 1)
+                                T("${room.title} · ${botMemberCaption(m)}", IosFont.caption, Sys.secondaryLabel, maxLines = 1)
+                            }
+                            Disclosure()
+                        }
+                    }
+                }
+            }
+
             IosSection(header = "Collaborative Bot Rooms") {
                 if (app.bots.rooms.isEmpty()) {
                     IosRow(separator = true) {
@@ -1237,6 +1296,9 @@ private fun BotsDirectoryRoot(
     }
 
     if (ordering) BotsOrderView(app) { ordering = false }
+    modelMember?.let { (room, member) ->
+        BotMemberModelSheet(app, room, member) { modelMember = null }
+    }
     pendingDelete?.let { bot ->
         BotDeleteConfirmation(bot, onDelete = { deleteBot(bot) }, onDismiss = { pendingDelete = null })
     }

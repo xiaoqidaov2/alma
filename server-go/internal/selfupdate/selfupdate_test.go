@@ -131,11 +131,13 @@ func TestModeOf(t *testing.T) {
 		{"0", "", ModeOff}, {"off", "", ModeOff}, {" MANUAL ", "", ModeOff},
 		{"download", "", ModeDownload},
 		{"1", `{"updateSchedule":"manual"}`, ModeInstall},
-		{"", "", ModeInstall}, {"", `{}`, ModeInstall},
+		// Fork default: upstream self-update is off unless the env
+		// explicitly enables it; settings alone never turn it on.
+		{"", "", ModeOff}, {"", `{}`, ModeOff},
 		{"", `{"updateSchedule":"manual"}`, ModeOff},
-		{"", `{"autoRestartUpdates":false}`, ModeDownload},
-		{"", `{"updateSchedule":"daily"}`, ModeInstall},
-		{"bogus", `{"autoRestartUpdates":false}`, ModeDownload},
+		{"", `{"autoRestartUpdates":false}`, ModeOff},
+		{"", `{"updateSchedule":"daily"}`, ModeOff},
+		{"bogus", `{"autoRestartUpdates":false}`, ModeOff},
 	} {
 		if got := ModeOf(c.env, obj(c.general)); got != c.want {
 			t.Errorf("%q %s: %s", c.env, c.general, got)

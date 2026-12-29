@@ -101,6 +101,6 @@ func (a *App) botRuns(bot, key string) string {
 // botRoomRuns is what a member's next turn in the room runs on, beside its
 // name.
 func (a *App) botRoomRuns(room *api.BotRoom, m *api.BotRoomMember) string {
-	key, _ := a.botRoomModelKey(room, m.BotID)
+	key, _ := a.botRoomModelKey(room, m)
 	return a.botRuns(m.Name, key)
 }

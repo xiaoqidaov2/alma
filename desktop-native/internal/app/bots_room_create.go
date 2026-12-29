@@ -126,39 +126,27 @@ func (a *App) botRoomCreateDialog(c *ui.Context, p *theme.Palette, room *api.Bot
 	})
 }
 
-// botRoomModelKey is the model a member's turns in the room run on, as the
-// server picks it (Orchestrator.botTurnModel): the bot's own, else the
-// room's, else the default. from says which of the three.
-func (a *App) botRoomModelKey(room *api.BotRoom, botID string) (key, from string) {
-	if b := a.botByID(botID); b != nil && b.Model != nil {
-		key, from = strings.TrimSpace(*b.Model), "own"
+// botRoomModelKey is the model a member's turns in the room run on:
+// only that member's own manual pick (device+bot), in its device's
+// form. Empty means that device's default decides — never this
+// machine's bot, room, or default model dressed up as the member's.
+func (a *App) botRoomModelKey(room *api.BotRoom, m *api.BotRoomMember) (key, from string) {
+	if m == nil || strings.TrimSpace(m.Model) == "" {
+		return "", "device"
 	}
-	if key == "" {
-		from = "room"
-		if ts := a.states[room.ThreadID]; ts != nil && ts.data != nil {
-			key = ts.data.Model
-		}
-		if t := a.threadByID(room.ThreadID); key == "" && t != nil {
-			key = t.Model
-		}
-	}
-	if key == "" {
-		key, from = a.defaultModel, "default"
-	}
-	if key == "" {
-		return "", ""
-	}
-	return key, from
+	return strings.TrimSpace(m.Model), "own"
 }
 
 // botRoomModelLine is that model and its harness, with where it comes from.
-func (a *App) botRoomModelLine(room *api.BotRoom, botID string) string {
-	key, from := a.botRoomModelKey(room, botID)
+func (a *App) botRoomModelLine(room *api.BotRoom, m *api.BotRoomMember) string {
+	key, from := a.botRoomModelKey(room, m)
 	harness, name := a.botRunsOn(key)
 	if l := botRanLabel("", harness, name); l != "" {
 		name = l
 	}
 	switch {
+	case from == "device":
+		return i18n.T("bots.room.modelDeviceDefault", "Device default (no manual pick)")
 	case name == "":
 		return ""
 	case from == "own":
@@ -172,7 +160,7 @@ func (a *App) botRoomModelLine(room *api.BotRoom, botID string) string {
 // botRoomMemberTip is what a member's chip says under the pointer: who it
 // is and the model it speaks with.
 func (a *App) botRoomMemberTip(c *ui.Context, p *theme.Palette, chip ui.Element, room *api.BotRoom, m *api.BotRoomMember) {
-	model, desc := a.botRoomModelLine(room, m.BotID), strings.TrimSpace(m.Description)
+	model, desc := a.botRoomModelLine(room, m), strings.TrimSpace(m.Description)
 	if model == "" && desc == "" {
 		return
 	}

@@ -25,7 +25,26 @@ data class BotAuthorMeta(
      *  and the model. Null on a message from before it did. */
     val harness: String? = null,
     val modelName: String? = null,
+    val deviceName: String? = null,
+    val remote: Boolean = false,
+    /** Which machine ran it: a member's identity is device+bot, never the
+     *  bot id alone — two machines can both run a bot called `alma`
+     *  (T-422). Null on a reply from before the server stamped it. */
+    val deviceId: String? = null,
+    val memberKey: String? = null,
+    /** The model key it ran with, in that device's own provider:model form. */
+    val model: String? = null,
 ) {
+    /** device+bot, the one identity a room member has. */
+    val key: String get() = memberKey ?: deviceId?.let { "$it:$botId" } ?: botId
+
+    /** "DESKTOP-BGE6NP7 · GPT-6.2 Sol": where it ran and with what, shown
+     *  for every member, not only remote ones — Remote is host-relative,
+     *  so gating on it hid the host bot's device (T-422/T-425). */
+    val deviceModel: String?
+        get() = listOfNotNull(deviceName, modelName ?: model?.substringAfter(':')?.takeIf { it.isNotEmpty() })
+            .joinToString(" · ").ifEmpty { null }
+
     val badgeText: String
         get() = avatar?.takeIf { it.isNotEmpty() } ?: name.take(1).uppercase().ifEmpty { "B" }
 
@@ -47,6 +66,11 @@ data class BotAuthorMeta(
                 color = j["color"]?.string?.takeIf { it.isNotEmpty() },
                 harness = j["harness"]?.string?.takeIf { it.isNotEmpty() },
                 modelName = j["modelName"]?.string?.takeIf { it.isNotEmpty() },
+                deviceName = j["deviceName"]?.string?.takeIf { it.isNotEmpty() },
+                remote = j["remote"]?.bool ?: false,
+                deviceId = j["deviceId"]?.string?.takeIf { it.isNotEmpty() },
+                memberKey = j["memberKey"]?.string?.takeIf { it.isNotEmpty() },
+                model = j["model"]?.string?.takeIf { it.isNotEmpty() },
             )
         }
     }
@@ -247,9 +271,32 @@ data class BotRoomMember(
     val avatar: String?,
     val color: String?,
     val role: String,
+    val deviceName: String? = null,
+    val remote: Boolean = false,
+    val online: Boolean? = null,
+    /** The machine this member runs on. Identity is device+bot: the cloud
+     *  helper and the company helper are both botId `alma` (T-422). */
+    val deviceId: String? = null,
+    val memberKey: String? = null,
+    /** The model picked by hand for this member, in its own device's
+     *  provider:model form; null = the device default. Never another
+     *  machine's model, and never the room's or this phone's. */
+    val model: String? = null,
 ) {
     val badgeText: String
         get() = avatar?.takeIf { it.isNotEmpty() } ?: name.take(1).uppercase().ifEmpty { "B" }
+
+    /** device+bot, the one identity a room member has. */
+    val key: String get() = memberKey ?: deviceId?.let { "$it:$botId" } ?: botId
+
+    /** The picked model's short name, or null for the device default. */
+    val modelLabel: String? get() = model?.substringAfter(':')?.takeIf { it.isNotEmpty() }
+
+    /** Whether a runtime/thinking id names this member. The host's own
+     *  member thinks as its bare botId, a remote member as device:bot;
+     *  matching the bare id against every member lit both `alma`s. */
+    fun matchesRuntimeId(id: String): Boolean =
+        id == key || (deviceId != null && id == "$deviceId:$botId") || (!remote && id == botId)
 
     companion object {
         fun from(j: JsonValue): BotRoomMember? {
@@ -262,7 +309,23 @@ data class BotRoomMember(
                 avatar = j["avatar"]?.string?.takeIf { it.isNotEmpty() },
                 color = j["color"]?.string?.takeIf { it.isNotEmpty() },
                 role = j["role"]?.string ?: "member",
+                deviceName = j["deviceName"]?.string?.takeIf { it.isNotEmpty() },
+                remote = j["remote"]?.bool ?: false,
+                online = j["online"]?.bool,
+                deviceId = j["deviceId"]?.string?.takeIf { it.isNotEmpty() },
+                memberKey = j["memberKey"]?.string?.takeIf { it.isNotEmpty() },
+                model = j["model"]?.string?.takeIf { it.isNotEmpty() },
             )
+        }
+    }
+}
+
+/** A non-bot seat in a room: the owner and the Router (小卡皮). */
+data class BotRoomParticipant(val kind: String, val name: String, val online: Boolean) {
+    companion object {
+        fun from(j: JsonValue): BotRoomParticipant? {
+            val kind = j["kind"]?.string?.takeIf { it.isNotEmpty() } ?: return null
+            return BotRoomParticipant(kind, j["name"]?.string ?: kind, j["online"]?.bool ?: true)
         }
     }
 }
@@ -358,6 +421,7 @@ data class BotRoom(
     val paused: Boolean,
     val pauseReason: String?,
     val members: List<BotRoomMember>,
+    val participants: List<BotRoomParticipant> = emptyList(),
     val activeGoal: BotGoal?,
     /** The bots waiting their turn behind the one now speaking, from a Mac
      *  whose rooms took turns. */
@@ -371,8 +435,15 @@ data class BotRoom(
      *  no longer a member is dropped. */
     fun authors(ids: List<String>): List<BotAuthorMeta> =
         ids.distinct().mapNotNull { id ->
-            members.firstOrNull { it.botId == id || it.slug == id }?.let {
-                BotAuthorMeta(it.botId, it.slug, it.name, it.avatar, it.color)
+            // device+bot first; a bare slug only when it names one member.
+            val member = members.firstOrNull { it.matchesRuntimeId(id) }
+                ?: members.filter { it.slug == id }.singleOrNull()
+            member?.let {
+                BotAuthorMeta(
+                    it.botId, it.slug, it.name, it.avatar, it.color,
+                    deviceName = it.deviceName, remote = it.remote,
+                    deviceId = it.deviceId, memberKey = it.key, model = it.model,
+                )
             }
         }
 
@@ -391,6 +462,7 @@ data class BotRoom(
                 paused = j["paused"]?.bool ?: false,
                 pauseReason = j["pauseReason"]?.string?.takeIf { it.isNotEmpty() },
                 members = j["members"]?.array.orEmpty().mapNotNull { BotRoomMember.from(it) },
+                participants = j["participants"]?.array.orEmpty().mapNotNull { BotRoomParticipant.from(it) },
                 activeGoal = BotGoal.from(j["goal"] ?: j["activeGoal"]),
                 queuedBotIds = (j["runtime"]?.get("queuedBotIds") ?: j["queuedBotIds"])?.array.orEmpty()
                     .mapNotNull { it.string?.takeIf { id -> id.isNotEmpty() } },
@@ -567,6 +639,45 @@ suspend fun AlmaApi.addRoomMember(threadId: String, botId: String, role: String 
 
 suspend fun AlmaApi.removeRoomMember(threadId: String, botId: String): BotRoom {
     val j = check(backend.delete("/api/rooms/${encodeSeg(threadId)}/members/${encodeSeg(botId)}")).json
+    return j?.let { BotRoom.from(it) } ?: throw ApiError(500, "Bad room payload")
+}
+
+/** One model on a member's own machine, as that machine lists it. */
+data class MemberModelEntry(val key: String, val name: String, val providerName: String?) {
+    companion object {
+        fun from(j: JsonValue): MemberModelEntry? {
+            val key = j["key"]?.string?.takeIf { it.isNotEmpty() } ?: return null
+            return MemberModelEntry(
+                key = key,
+                name = j["name"]?.string?.takeIf { it.isNotEmpty() } ?: key.substringAfter(':'),
+                providerName = j["providerName"]?.string?.takeIf { it.isNotEmpty() },
+            )
+        }
+    }
+}
+
+/**
+ * The models on [member]'s own machine, asked of that machine by the room
+ * host (or answered locally when the member is the host's). Configuring the
+ * company helper offers the company machine's list only — never this
+ * phone's, the room's, or another member's (T-421/T-425).
+ */
+suspend fun AlmaApi.roomMemberModels(threadId: String, member: BotRoomMember): List<MemberModelEntry> {
+    val deviceId = member.deviceId ?: throw ApiError(400, L10n.tr("This member has no device yet. Update Alma on the computer."))
+    val j = check(backend.get(
+        "/api/rooms/${encodeSeg(threadId)}/remote-members/${encodeSeg(deviceId)}/${encodeSeg(member.botId)}/models",
+    )).json
+    return j?.get("models")?.array.orEmpty().mapNotNull { MemberModelEntry.from(it) }
+}
+
+/** Picks [model] ("" = device default) for [member] by hand; the next
+ *  dispatched turn uses it. Stored on the room roster by device+bot. */
+suspend fun AlmaApi.setRoomMemberModel(threadId: String, member: BotRoomMember, model: String): BotRoom {
+    val deviceId = member.deviceId ?: throw ApiError(400, L10n.tr("This member has no device yet. Update Alma on the computer."))
+    val j = check(backend.put(
+        "/api/rooms/${encodeSeg(threadId)}/remote-members/${encodeSeg(deviceId)}/${encodeSeg(member.botId)}/model",
+        JsonValue.of("model" to model),
+    )).json
     return j?.let { BotRoom.from(it) } ?: throw ApiError(500, "Bad room payload")
 }
 

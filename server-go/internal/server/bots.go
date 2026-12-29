@@ -900,8 +900,17 @@ func (s *Server) handleBotRoomSend(msg []byte) bool {
 	go func() {
 		bgCtx, bgCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer bgCancel()
+		// A mirrored room is hosted elsewhere: forward to the host
+		// instead of running this device's orchestrator on it.
+		clientID := strings.TrimPrefix(rowID, f.Data.ThreadID+"--")
+		if s.Remote != nil && s.Remote.forwardRoomUserMessage(bgCtx, f.Data.ThreadID, userText, clientID) {
+			return
+		}
 		if err := s.Bots.OnUserMessage(bgCtx, f.Data.ThreadID, rowID, userText); err != nil {
 			log.Printf("[Bots] room %s: OnUserMessage: %v", f.Data.ThreadID, err)
+		}
+		if s.Remote != nil {
+			s.Remote.pushRoomSyncSoon(f.Data.ThreadID)
 		}
 	}()
 	return true
@@ -1171,6 +1180,12 @@ func (h *serverBotHost) PostRoomMessage(ctx context.Context, threadID, text stri
 		if row := h.ths.TurnAssistantForBroadcast(ctx, rowID); row != nil {
 			_ = h.s.Threads.Broadcast(ctx, "message_added", json.RawMessage(jsonx.Marshal(row)), nil)
 		}
+	}
+	// A bot/system/router post in a hosted room must reach mirror devices
+	// now; without this they only learn of the reply at the next periodic
+	// sync (60s), which reads as the room not answering.
+	if h.s.Remote != nil {
+		h.s.Remote.pushRoomSyncAsync(threadID)
 	}
 	return rowID
 }

@@ -672,10 +672,10 @@ func (s *Server) selfUpdating() bool {
 		return false // G182: Go runs it
 	}
 	switch strings.ToLower(strings.TrimSpace(s.nodeGetenv("ALMA_AUTO_UPDATE"))) {
-	case "0", "off", "false", "no", "manual":
-		return false
+	case "1", "on", "true", "yes", "install", "download":
+		return true
 	}
-	return true
+	return false // fork: upstream updates stay off unless explicitly enabled
 }
 
 func (s *Server) nodeEnvOn(k string) bool {

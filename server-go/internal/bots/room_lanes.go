@@ -1429,11 +1429,16 @@ type laneOutcome struct {
 	unsent bool
 	busy   bool
 	data   *jsonx.Object
+	// remoteModel is the model a remote device reported actually running.
+	remoteModel string
 }
 
 // model is the "provider:model" the turn ended on: a backup model when one
 // had to step in, so not always the one it was asked with.
 func (out laneOutcome) model(asked string) string {
+	if out.remoteModel != "" {
+		return out.remoteModel
+	}
 	if m := turnModelOf(out.data); m != "" {
 		return m
 	}
@@ -1944,6 +1949,9 @@ func (o *Orchestrator) roomBudgetSpent(ctx context.Context, host RoomHost, roomI
 func roomRepeatOf(log []RoomLine, botID, text string) (RoomLine, bool) {
 	for i := len(log) - 1; i >= 0; i-- {
 		l := log[i]
+		if l.Kind == "human" || l.Kind == "router" {
+			break // a new dispatch since: matching an older answer is fine
+		}
 		if !roomIsAgentKind(l.Kind) || (l.Kind == "bot" && l.BotID == botID) {
 			continue
 		}
@@ -2319,6 +2327,13 @@ func (o *Orchestrator) roomTriageGate(ctx context.Context, host RoomHost, room *
 		return false, "", "loop-cap (lapped)"
 	}
 
+	if bot.Remote {
+		// Model config is per-device: judging whether a remote bot
+		// should wake must not spend this host's model quota on its
+		// behalf, and its own model key names providers on ITS machine.
+		// Human and called-by-name wakes above already returned.
+		return false, "", "remote-no-host-triage"
+	}
 	input := o.roomTriageInput(ctx, room, bot, log, unread, directed, claimed, sinceHuman)
 	if err := o.triageSem.acquire(ctx); err != nil {
 		return false, "", "cancelled"

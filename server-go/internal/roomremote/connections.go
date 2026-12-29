@@ -96,8 +96,10 @@ func EnsureTables(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_bot_room_connections_room ON bot_room_connections(room_thread_id)`)
-	return err
+	if _, err = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_bot_room_connections_room ON bot_room_connections(room_thread_id)`); err != nil {
+		return err
+	}
+	return ensureJoinedTables(ctx, db)
 }
 
 func randomToken() (string, error) {

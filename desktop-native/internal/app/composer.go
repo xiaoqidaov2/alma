@@ -408,7 +408,13 @@ func (a *App) composer(c *ui.Context, p *theme.Palette, home bool) {
 				if m != nil && m.Capabilities.ImageOutput && !qc {
 					a.cmpImageAspect(c, p, key, m, busy)
 				}
-				a.cmpModelChip(c, p, key, cur, showLabel)
+				// No model picker in a room: each bot's model is picked
+				// per bot (member chip / Settings remote bots), and a
+				// composer picker here only misleads people into
+				// thinking it changes a bot's model. Direct chats keep it.
+				if a.botRoomFor(key) == nil {
+					a.cmpModelChip(c, p, key, cur, showLabel)
+				}
 				if !home && !qc {
 					a.contextGauge(c, p) // a side chat has it too (Discord: Kayphoon)
 				}

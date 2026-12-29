@@ -200,23 +200,29 @@ func TestRoomCreateRefused(t *testing.T) {
 	}
 }
 
-// The model a member speaks with, in the server's order: its own, the
-// room's, the default.
-func TestRoomMemberModelOrder(t *testing.T) {
+// T-422: a member's model line is only its own manual pick
+// (device+bot). The same botId on another machine, the room model and
+// this machine's default never dress up as the member's model.
+func TestRoomMemberModelIdentity(t *testing.T) {
 	r := newRoomCreateRig(t, false)
 	a, room := r.a, &r.a.bots.rooms[0]
-	line := func(id string) string { return a.botRoomModelLine(room, id) }
-	if got := line("b1"); got != "Alma · Sonnet · set on this bot" {
-		t.Errorf("own: %q", got)
+	cloud := &api.BotRoomMember{BotID: "alma", DeviceID: "host-device", DeviceName: "htch-runtime", Model: "magpie:auto/deepseek-v4.1-flash"}
+	company := &api.BotRoomMember{BotID: "alma", DeviceID: "device-company", DeviceName: "DESKTOP-BGE6NP7", Remote: true}
+	if got := a.botRoomModelLine(room, cloud); !strings.Contains(got, "set on this bot") {
+		t.Errorf("cloud alma: %q", got)
 	}
-	if got := line("b2"); got != "Alma · Mini · default model" {
-		t.Errorf("default: %q", got)
+	if got := a.botRoomModelLine(room, company); got != "Device default (no manual pick)" {
+		t.Errorf("company alma must not borrow a model: %q", got)
 	}
-	a.threads = append(a.threads, api.Thread{ID: "rm1", Model: "p2:big"})
-	if got := line("b2"); got != "Alma · Big · the room's model" {
-		t.Errorf("room: %q", got)
+	company.Model = "cctq:gpt-6.2-sol"
+	if got := a.botRoomModelLine(room, company); !strings.Contains(got, "set on this bot") {
+		t.Errorf("company alma picked: %q", got)
 	}
-	if got := line("b1"); got != "Alma · Sonnet · set on this bot" {
-		t.Errorf("own in a room with a model: %q", got)
+	// Capsule author resolves by member key, not botId: the remote alma
+	// is the company one even though a local alma exists.
+	room.Members = append(room.Members, *cloud, *company)
+	ba, ok := a.botCapsuleAuthor(room, "device-company:alma")
+	if !ok || ba.DeviceName != "DESKTOP-BGE6NP7" {
+		t.Errorf("capsule author = %+v ok=%v", ba, ok)
 	}
 }

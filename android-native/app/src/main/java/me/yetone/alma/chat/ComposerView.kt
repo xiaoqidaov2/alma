@@ -324,6 +324,9 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
     // with Alma herself there is no Stop: you just keep texting, and what
     // you send joins the turn she is on.
     val personalChat = LocalPersonalChat.current
+    // A bot room has no composer model: each member's model is picked on
+    // the member, from its own machine (T-421). Direct chats keep theirs.
+    val inBotRoom = app.bots.room(model.threadId) != null
     val showsStop = model.isGenerating && !canSend && !personalChat
     // A conversation (not Alma's own): the field, and under it the tools
     // row, as on the desktop (Discord: Alex): +, More, reasoning effort,
@@ -1918,7 +1921,7 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
                     },
                     lead,
                 )
-                if (currentModel?.reasoning == true) {
+                if (!inBotRoom && currentModel?.reasoning == true) {
                     ComposerEffortButton(modelLevels(currentModel), effort, { level ->
                         app.updateReasoningEffort(level)
                         val id = model.settingId
@@ -1934,8 +1937,10 @@ fun ComposerView(model: ThreadModel, placeholder: String? = null, more: () -> Li
                         text.title to (if (twin) text.detail else null)
                     }
                 }
-                ComposerModelButton(modelId, named?.first ?: L10n.tr("Model"), named?.second, { showModelPicker = true },
-                    Modifier.layoutId(ComposerBarLayout.FLEXIBLE))
+                if (!inBotRoom) {
+                    ComposerModelButton(modelId, named?.first ?: L10n.tr("Model"), named?.second, { showModelPicker = true },
+                        Modifier.layoutId(ComposerBarLayout.FLEXIBLE))
+                }
                 val usage = model.contextUsage
                 if (usage != null) ComposerContextRingIfMessages(model, usage)
             }

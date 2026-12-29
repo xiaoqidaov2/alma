@@ -25,6 +25,9 @@ type RemoteTurnRequest struct {
 	UserText         string
 	Files            []any
 	DeviceID         string
+	// Model is the manually picked model for this bot, in the target
+	// device's own "provider:model" form. Empty = target decides.
+	Model string
 }
 
 // RemoteTurnResult is what the remote computer's bot answered.
@@ -57,7 +60,7 @@ func (o *Orchestrator) getRemoteRunner() RemoteTurnRunner {
 
 // SetRemotePresence wires the cached relay presence lookup used to mark
 // remote members online/offline in room responses.
-func (o *Orchestrator) SetRemotePresence(fn func(deviceID string) (online bool, known bool)) {
+func (o *Orchestrator) SetRemotePresence(fn func(deviceID string) (online bool, deviceName string, known bool)) {
 	o.remoteMu.Lock()
 	o.remotePresence = fn
 	o.remoteMu.Unlock()
@@ -75,6 +78,10 @@ type RemoteMemberInput struct {
 	Description string  `json:"description,omitempty"`
 	Role        string  `json:"role,omitempty"`
 	Enabled     *bool   `json:"enabled,omitempty"`
+	// Model is the manually picked model in the member device's own
+	// "provider:model" form. Nil preserves any existing pick (a re-join
+	// must not wipe it); a pointer to "" clears it.
+	Model *string `json:"model,omitempty"`
 }
 
 // authorForBot builds message author metadata. Remote bots keep their raw
@@ -93,8 +100,12 @@ func authorForBot(bot *BotProfile, model string) BotAuthorMeta {
 	if bot == nil {
 		return BotAuthorMeta{BotID: DefaultBotID, Slug: DefaultBotID, Name: "Alma", Color: defaultBotColor, Model: model}
 	}
+	// No MemberKey: the host-local lane identity stays the bot id;
+	// device fields carry the origin proof for viewers.
 	return BotAuthorMeta{
-		BotID: bot.ID, Slug: bot.Slug, Name: bot.Name, Avatar: bot.Avatar, Color: bot.Color, Model: model,
+		BotID:    bot.ID,
+		DeviceID: bot.DeviceID, DeviceName: bot.DeviceName,
+		Slug: bot.Slug, Name: bot.Name, Avatar: bot.Avatar, Color: bot.Color, Model: model,
 	}
 }
 
@@ -160,3 +171,11 @@ func (o *Orchestrator) recordRemoteSpend(ctx context.Context, roomID string, cos
 // remoteTurnTimeout is how long the source room waits for a remote device's
 // answer after the relay acked delivery. Tests shorten it.
 var remoteTurnTimeout = 15 * time.Minute
+
+// SetLocalDevice wires this computer's own device identity, shown as the
+// device label on local members.
+func (o *Orchestrator) SetLocalDevice(fn func() (deviceID, deviceName string)) {
+	o.remoteMu.Lock()
+	defer o.remoteMu.Unlock()
+	o.localDevice = fn
+}

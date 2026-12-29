@@ -527,3 +527,15 @@
 "No chats here" = "这里没有对话";
 "Clear or switch the filter to see other chats." = "清除或换一个筛选，就能看到其他对话。";
 "1 chat" = "1 个对话";
+
+/* Room member models (T-425) */
+"%@ model" = "%@ 的模型";
+"Models on %@. The next turn uses the one you pick." = "%@ 上的模型。选哪个，下一单就用哪个。";
+"The next turn uses the one you pick." = "选哪个，下一单就用哪个。";
+"Device default (no manual pick)" = "设备默认（不手动选）";
+"Device default" = "设备默认";
+"Asking that device for its models…" = "正在向那台设备要模型列表…";
+"That device reported no models." = "那台设备没有报任何模型。";
+"Room Members & Models" = "房间成员与模型";
+"Each member runs on its own machine with its own models and quota. Tap one to pick its model from that machine's list." = "每个成员跑在自己的机器上，用自己的模型和额度。点一个，从它那台机器的列表里选模型。";
+"This member has no device yet. Update Alma on the computer." = "这个成员还没有设备信息。先更新电脑上的 Alma。";

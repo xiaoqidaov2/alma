@@ -35,12 +35,19 @@ type roomRemoteService struct {
 	peerMu   sync.Mutex
 	peerFunc func() roomPeer
 
-	pendingMu sync.Mutex
-	turnWait  map[string]chan roomremote.TurnResult
-	joinWait  map[string]chan roomremote.JoinResult
+	pendingMu    sync.Mutex
+	turnWait     map[string]chan roomremote.TurnResult
+	joinWait     map[string]chan roomremote.JoinResult
+	modelsWait   map[string]chan roomremote.ModelsResult
+	modelSetWait map[string]chan roomremote.ModelSetResult
 
 	presenceMu sync.RWMutex
-	presence   map[string]bool
+	presence   map[string]presenceEntry
+
+	approvalMu         sync.Mutex
+	activeTurns        map[string]*activeTurnRoute
+	forwardedApprovals map[string]approvalRoute
+	injectedApprovals  map[string]injectedApproval
 }
 
 func newRoomRemoteService(s *Server) *roomRemoteService {
@@ -48,7 +55,7 @@ func newRoomRemoteService(s *Server) *roomRemoteService {
 		s:        s,
 		turnWait: map[string]chan roomremote.TurnResult{},
 		joinWait: map[string]chan roomremote.JoinResult{},
-		presence: map[string]bool{},
+		presence: map[string]presenceEntry{},
 	}
 	svc.store = &roomremote.Store{DB: func() *sql.DB { return s.DB() }}
 	svc.peerFunc = func() roomPeer {
@@ -72,8 +79,17 @@ func (svc *roomRemoteService) attach() {
 	if svc.s.Bots == nil {
 		return
 	}
+	svc.watchApprovals()
+	go svc.syncLoop()
 	svc.s.Bots.SetRemoteRunner(svc)
 	svc.s.Bots.SetRemotePresence(svc.online)
+	svc.s.Bots.SetLocalDevice(func() (string, string) {
+		p := svc.peer()
+		if p == nil {
+			return "", ""
+		}
+		return p.DeviceID(), p.DeviceLabel()
+	})
 }
 
 func (svc *roomRemoteService) db(ctx context.Context) (*sql.DB, error) {
@@ -125,11 +141,29 @@ func (svc *roomRemoteService) sendPeerPayload(ctx context.Context, to, prefix st
 	return p.SendPeer(ctx, to, peerFrameID(prefix), string(data))
 }
 
-func (svc *roomRemoteService) online(deviceID string) (bool, bool) {
+type presenceEntry struct {
+	online     bool
+	deviceName string
+}
+
+func (svc *roomRemoteService) online(deviceID string) (bool, string, bool) {
 	svc.presenceMu.RLock()
 	defer svc.presenceMu.RUnlock()
-	on, ok := svc.presence[deviceID]
-	return on, ok
+	e, ok := svc.presence[deviceID]
+	return e.online, e.deviceName, ok
+}
+
+// deviceNameFor resolves a device label from cached presence, refreshing
+// once from the relay when the cache has no name for it.
+func (svc *roomRemoteService) deviceNameFor(ctx context.Context, deviceID string) string {
+	if _, name, known := svc.online(deviceID); known && name != "" {
+		return name
+	}
+	if _, err := svc.refreshPresence(ctx); err != nil {
+		return ""
+	}
+	_, name, _ := svc.online(deviceID)
+	return name
 }
 
 func (svc *roomRemoteService) refreshPresence(ctx context.Context) ([]mobilerelay.PresenceAgent, error) {
@@ -143,7 +177,11 @@ func (svc *roomRemoteService) refreshPresence(ctx context.Context) ([]mobilerela
 	}
 	svc.presenceMu.Lock()
 	for _, a := range agents {
-		svc.presence[a.ID] = a.Online
+		name := a.Device
+		if name == "" {
+			name = a.Name
+		}
+		svc.presence[a.ID] = presenceEntry{online: a.Online, deviceName: name}
 	}
 	svc.presenceMu.Unlock()
 	return agents, nil
@@ -218,10 +256,14 @@ func (svc *roomRemoteService) JoinConnection(ctx context.Context, rawLink string
 		if !b.Enabled {
 			continue
 		}
-		roster = append(roster, roomremote.RemoteBot{
+		rb := roomremote.RemoteBot{
 			BotID: b.ID, Slug: b.Slug, Name: b.Name, Avatar: b.Avatar,
 			Color: b.Color, Description: b.Description, Enabled: true,
-		})
+		}
+		if b.Model != nil {
+			rb.Model = *b.Model
+		}
+		roster = append(roster, rb)
 	}
 	reqID := peerFrameID("join")
 	req := roomremote.JoinRequest{
@@ -247,6 +289,22 @@ func (svc *roomRemoteService) JoinConnection(ctx context.Context, rawLink string
 		if !res.OK {
 			return &res, errors.New(res.Error)
 		}
+		// Mirror the joined room locally right away so this device's
+		// sidebar shows it; the host's sync snapshot fills in roster
+		// and messages moments later.
+		if res.RoomThreadID != "" {
+			sync := &roomremote.RoomSync{
+				V: roomremote.ProtocolVersion, Kind: roomremote.KindRoomSync,
+				RoomID: res.RoomThreadID, Title: res.RoomTitle,
+				HostDeviceID: res.HostDeviceID, HostName: res.HostName,
+			}
+			if sync.HostDeviceID == "" {
+				sync.HostDeviceID = link.HostDeviceID
+			}
+			if _, err := svc.applyRoomSync(ctx, sync); err != nil {
+				log.Printf("[room-remote] mirror joined room %s: %v", res.RoomThreadID, err)
+			}
+		}
 		return &res, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -266,7 +324,12 @@ func (svc *roomRemoteService) handlePeer(pf mobilerelay.PeerFrame) {
 		return
 	}
 	svc.presenceMu.Lock()
-	svc.presence[pf.From] = true
+	e := svc.presence[pf.From]
+	e.online = true
+	if pf.Device != "" {
+		e.deviceName = pf.Device
+	}
+	svc.presence[pf.From] = e
 	svc.presenceMu.Unlock()
 	payload := pf.S
 	if payload == "" && pf.B != "" {
@@ -292,6 +355,28 @@ func (svc *roomRemoteService) handlePeer(pf mobilerelay.PeerFrame) {
 		if roomremote.DecodePeer([]byte(payload), &res) == nil {
 			svc.resolveJoin(res)
 		}
+	case roomremote.KindRoomApprovalRequest:
+		svc.handleIncomingApproval(pf, []byte(payload))
+	case roomremote.KindRoomApprovalResult:
+		svc.handleIncomingApprovalResult(pf, []byte(payload))
+	case roomremote.KindRoomModels:
+		svc.handleIncomingModels(pf, []byte(payload))
+	case roomremote.KindRoomModelSet:
+		svc.handleIncomingModelSet(pf, []byte(payload))
+	case roomremote.KindRoomModelSetResult:
+		var res roomremote.ModelSetResult
+		if roomremote.DecodePeer([]byte(payload), &res) == nil {
+			svc.resolveModelSet(res)
+		}
+	case roomremote.KindRoomModelsResult:
+		var res roomremote.ModelsResult
+		if roomremote.DecodePeer([]byte(payload), &res) == nil {
+			svc.resolveModels(res)
+		}
+	case roomremote.KindRoomSync:
+		svc.handleRoomSync([]byte(payload))
+	case roomremote.KindRoomUserMessage:
+		svc.handleRoomUserMessage([]byte(payload))
 	case roomremote.KindRoomMessage:
 		var msg roomremote.RouterMessage
 		if roomremote.DecodePeer([]byte(payload), &msg) == nil && svc.s.Bots != nil {

@@ -151,7 +151,7 @@ func TestRemoteBotOfflineReportsErrorNotSuccess(t *testing.T) {
 		g.host.mu.Lock()
 		defer g.host.mu.Unlock()
 		for _, p := range g.host.posted {
-			if p.source == "room-system" && strings.Contains(p.text, "can't reply") && strings.Contains(p.text, "offline") {
+			if p.source == "room-system" && strings.Contains(p.text, "离线") {
 				return true
 			}
 		}

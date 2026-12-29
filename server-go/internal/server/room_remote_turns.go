@@ -25,7 +25,7 @@ func (svc *roomRemoteService) RunRemoteBotTurn(ctx context.Context, deviceID str
 	}
 	wire := roomremote.TurnRequest{
 		V: roomremote.ProtocolVersion, Kind: roomremote.KindRoomTurn, RequestID: req.RequestID,
-		RoomID: req.RoomID, RoomTitle: req.RoomTitle, BotID: req.BotID, BotSlug: req.BotSlug, BotName: req.BotName,
+		RoomID: req.RoomID, RoomTitle: req.RoomTitle, BotID: req.BotID, BotSlug: req.BotSlug, BotName: req.BotName, Model: req.Model,
 		EphemeralContext: req.EphemeralContext, UserText: req.UserText, Files: req.Files,
 		FromDeviceID: p.DeviceID(), FromDeviceName: p.DeviceLabel(),
 	}
@@ -112,8 +112,32 @@ func (svc *roomRemoteService) executeLocalTurn(ctx context.Context, req roomremo
 	if err != nil {
 		return res, err
 	}
-	text, errText, model, cost := svc.s.Bots.RunLocalBotTurn(ctx, bots.StartBotTurnOpts{
-		ThreadID: lane, BotID: bot.ID, RoomThreadID: req.RoomID,
+	// The manually picked model wins: the one the host dispatched with,
+	// else this bot's own profile model on this machine. A picked model
+	// that does not exist here is an explicit error, never a silent
+	// fall-back to whatever the lane used last time.
+	model := strings.TrimSpace(req.Model)
+	if model == "" && bot.Model != nil {
+		model = strings.TrimSpace(*bot.Model)
+	}
+	if model != "" && !svc.s.localModelAvailable(ctx, model) {
+		return res, fmt.Errorf("model %s is not available on this device", model)
+	}
+	if model != "" {
+		if db := svc.s.DB(); db != nil {
+			// Keep the hidden lane thread on the picked model so a
+			// model change applies to the very next turn.
+			_, _ = db.ExecContext(ctx, `UPDATE chat_threads SET model = ? WHERE id = ?`, model, lane)
+		}
+	}
+	// While this turn runs, its approval cards forward to the room host
+	// (room_remote_approvals.go).
+	endTurn := svc.beginActiveTurn(req.RoomID, activeTurnRoute{
+		hostDeviceID: req.FromDeviceID, botID: bot.ID, botName: bot.Name,
+	})
+	defer endTurn()
+	text, errText, ranModel, cost := svc.s.Bots.RunLocalBotTurn(ctx, bots.StartBotTurnOpts{
+		ThreadID: lane, BotID: bot.ID, RoomThreadID: req.RoomID, Model: model,
 		Source: "bot-room", EphemeralContext: req.EphemeralContext, UserText: req.UserText, FileParts: req.Files,
 	})
 	if errText != "" {
@@ -121,7 +145,10 @@ func (svc *roomRemoteService) executeLocalTurn(ctx context.Context, req roomremo
 	}
 	res.OK = true
 	res.Text = text
-	res.Model = model
+	res.Model = ranModel
+	if res.Model == "" {
+		res.Model = model
+	}
 	res.CostUsd = cost
 	return res, nil
 }
@@ -208,10 +235,15 @@ func (svc *roomRemoteService) handleIncomingJoin(pf mobilerelay.PeerFrame, raw [
 		if strings.TrimSpace(b.BotID) == "" {
 			continue
 		}
-		ins = append(ins, bots.RemoteMemberInput{
+		in := bots.RemoteMemberInput{
 			DeviceID: pf.From, DeviceName: deviceName, BotID: b.BotID, Slug: b.Slug,
 			Name: b.Name, Avatar: b.Avatar, Color: b.Color, Description: b.Description, Enabled: &b.Enabled,
-		})
+		}
+		if b.Model != "" {
+			m := b.Model
+			in.Model = &m
+		}
+		ins = append(ins, in)
 	}
 	if len(ins) == 0 {
 		out.Error = "no valid bots offered"
@@ -229,6 +261,10 @@ func (svc *roomRemoteService) handleIncomingJoin(pf mobilerelay.PeerFrame, raw [
 	}
 	out.OK = true
 	out.RoomThreadID = conn.RoomThreadID
+	if p := svc.peer(); p != nil {
+		out.HostDeviceID = p.DeviceID()
+		out.HostName = p.DeviceLabel()
+	}
 	if room, _ := svc.s.Bots.GetRoom(context.Background(), conn.RoomThreadID); room != nil {
 		out.RoomTitle = room.Title
 	}
@@ -239,4 +275,5 @@ func (svc *roomRemoteService) handleIncomingJoin(pf mobilerelay.PeerFrame, raw [
 		})
 	}
 	reply()
+	go svc.pushRoomSync(context.Background(), conn.RoomThreadID)
 }

@@ -22,17 +22,17 @@ func (a *App) ServerProblem(p sidecar.Problem) {
 	if p == (sidecar.Problem{}) {
 		return
 	}
+	if !p.Missing {
+		// A desktop/server version skew is normal in this fork (the two
+		// are replaced separately) and upstream updates are disabled:
+		// never nag, never point at the official download.
+		return
+	}
 	T := i18n.T
 	a.update(func() {
-		title := T("serverProblem.staleTitle", "The update didn't finish")
-		desc := T("serverProblem.stale", "Alma's server is still {{version}}. Quit Alma and install the latest version over it.", "version", p.Stale)
-		if p.Missing {
-			title = T("serverProblem.missingTitle", "Alma's server is missing")
-			desc = T("serverProblem.missing", "An antivirus may have removed it. Quit Alma and install the latest version over it.")
-		}
+		title := T("serverProblem.missingTitle", "Alma's server is missing")
+		desc := T("serverProblem.missing", "An antivirus may have removed it. Quit Alma and install the latest version over it.")
 		it := a.pushToast(toastError, title, desc)
-		it.action = T("serverProblem.download", "Download")
-		it.onAction = func() { openExternal(almaHome()) }
 		it.mxStacked = true
 		it.left = 30 * time.Second // long enough to be read after the window opened
 	})

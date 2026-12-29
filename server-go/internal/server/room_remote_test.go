@@ -248,8 +248,8 @@ func TestRoomRemotePresenceAndIdentity(t *testing.T) {
 	if err != nil || len(agents) != 1 || !agents[0].Online {
 		t.Fatalf("presence = %+v, %v", agents, err)
 	}
-	if on, known := s.Remote.online("company-device"); !known || !on {
-		t.Fatalf("cached online = %v/%v", on, known)
+	if on, name, known := s.Remote.online("company-device"); !known || !on || name != "company-pc" {
+		t.Fatalf("cached online = %v/%q/%v", on, name, known)
 	}
 	id := s.Remote.identity()
 	if id["deviceId"] != "host-device" || id["deviceName"] != "cloud-pc" || id["relayUrl"] != "wss://relay.test" {

@@ -10,6 +10,7 @@
 package me.yetone.alma.chat
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -79,6 +80,10 @@ data class BotIMRow(
     val files: List<Part>,
     /** The reader's own message: right-aligned, the chat's user bubble, no avatar. */
     val self: Boolean,
+    /** The Router (小卡皮) dispatching into the room: not the owner, not a
+     *  bot — its own name, face and tinted bubble, so a dispatch never
+     *  reads as the owner's own words. */
+    val router: Boolean = false,
     /** The herdr chats a bot's reply handed work to or pointed at, drawn as
      *  cards under the bubble: the line `alma herdr new|send|card` prints is
      *  in a tool output, which these threads never draw (yetone, 12-22: the
@@ -182,6 +187,7 @@ object BotIMChat {
                     stocking = stocking,
                     files = files,
                     self = m.role == MessageRole.User,
+                    router = isRouter(m),
                     chats = chats,
                     author = if (m.role == MessageRole.Assistant) BotAuthorMeta.from(m.metadata.raw["botAuthor"]) else null,
                     head = !same,
@@ -236,11 +242,19 @@ object BotIMChat {
     /** Who wrote it, for the grouping rules: the two sides of the room, and
      *  one key per bot. In a [room] it is also what the reply was written
      *  with, as the run's head names both. */
+    /** A Router dispatch: the server stamps senderKind/source on it
+     *  (role stays assistant, no botAuthor). */
+    fun isRouter(m: ChatMessage): Boolean =
+        m.metadata.raw["senderKind"]?.string == "router" || m.metadata.raw["source"]?.string == "room-router"
+
     fun senderKey(m: ChatMessage, room: Boolean = false): String {
+        if (isRouter(m)) return "router"
         if (m.role == MessageRole.User) return "self"
         if (m.role == MessageRole.System) return "system"
         val author = BotAuthorMeta.from(m.metadata.raw["botAuthor"])
-        return if (author != null) "bot:" + author.botId + (author.ran?.takeIf { room }?.let { "\n$it" } ?: "") else "assistant"
+        // device+bot: both helpers are botId `alma`, and a botId key ran
+        // their replies together as one sender (T-422).
+        return if (author != null) "bot:" + author.key + (author.ran?.takeIf { room }?.let { "\n$it" } ?: "") else "assistant"
     }
 
     /** "15:49", the separator's one line. */
@@ -285,7 +299,14 @@ fun BotIMRowView(row: BotIMRow, group: Boolean, live: Boolean = false) {
             ) {
                 if (group && !row.self) {
                     val author = row.author
-                    if (row.head && author != null) {
+                    if (row.head && row.router) {
+                        BotAvatarCircle(
+                            avatar = null,
+                            colorHex = "#e8833a",
+                            size = BotIMChat.FACE.dp,
+                            seed = "router-xiaokapi",
+                        )
+                    } else if (row.head && author != null) {
                         BotAvatarCircle(
                             avatar = author.avatar,
                             colorHex = author.color,
@@ -305,16 +326,34 @@ fun BotIMRowView(row: BotIMRow, group: Boolean, live: Boolean = false) {
                     horizontalAlignment = if (row.self) Alignment.End else Alignment.Start,
                 ) {
                     val author = row.author
+                    if (group && row.head && row.router) {
+                        Row(
+                            Modifier.padding(start = 2.dp, bottom = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            T("Router（小卡皮）", IosFont.caption, Theme.accent, Modifier.alignByBaseline(), maxLines = 1)
+                        }
+                    }
+                    if (group && row.head && row.self) {
+                        Row(
+                            Modifier.padding(end = 2.dp, bottom = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            T("你（Owner）", IosFont.caption, Theme.Text.secondary, Modifier.alignByBaseline(), maxLines = 1)
+                        }
+                    }
                     if (group && !row.self && row.head && author != null) {
                         Row(
                             Modifier.padding(start = 2.dp, bottom = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             T(author.name, IosFont.caption, Theme.Text.secondary, Modifier.alignByBaseline(), maxLines = 1)
-                            // The harness and the model it was written with: a
-                            // room said only who (X: @ycyc0421).
-                            author.ran?.let {
-                                T(it, IosFont.caption2, Theme.Text.tertiary, Modifier.weight(1f, fill = false).alignByBaseline(), maxLines = 1)
+                            // Where it ran and what it was written with,
+                            // for every member — not only remote ones:
+                            // Remote is host-relative (T-422/T-425).
+                            val where = listOfNotNull(author.deviceName, author.ran).joinToString(" · ")
+                            if (where.isNotEmpty()) {
+                                T(where, IosFont.caption2, Theme.Text.tertiary, Modifier.weight(1f, fill = false).alignByBaseline(), maxLines = 1)
                             }
                         }
                     }
@@ -431,7 +470,11 @@ private fun IMBubble(row: BotIMRow, group: Boolean, live: Boolean, modifier: Mod
     // The reader's own bubble is the chat's user bubble (Theme.Bubble), not
     // the accent: in dark mode that is a near-white, and a long message
     // glared beside the stream's dark bubbles (yetone, 2026-12-22).
-    val fill = if (row.self) Theme.Bubble.user else Theme.Surface.card
+    val fill = when {
+        row.self -> Theme.Bubble.user
+        row.router -> Theme.accent.copy(alpha = 0.16f)
+        else -> Theme.Surface.card
+    }
     val ink = if (row.self) Theme.Bubble.userText else Theme.Text.primary
     // A room's others tighten the corner towards their avatar (bottom left);
     // a DM, with no avatar, tightens the other side. Once per run.
@@ -447,7 +490,9 @@ private fun IMBubble(row: BotIMRow, group: Boolean, live: Boolean, modifier: Mod
     val quoted = row.message.metadata.replyTo != null
     Column(
         modifier.sendFlightTarget(if (quoted) null else flightKey)
-            .clip(shape).background(fill).padding(horizontal = 12.dp, vertical = 8.dp),
+            .clip(shape).background(fill)
+            .then(if (row.router) Modifier.border(1.dp, Theme.accent.copy(alpha = 0.55f), shape) else Modifier)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         row.message.metadata.replyTo?.let { IMQuote(it, row.self) }

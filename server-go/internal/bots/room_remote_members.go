@@ -12,7 +12,7 @@ import (
 // rows before any bot lookup, as GetRoom does for local members.
 func (o *Orchestrator) listRemoteMembers(ctx context.Context, db *sql.DB, roomID string) ([]BotRoomMemberView, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT device_id, device_name, bot_id, slug, name, avatar, color, description, role, enabled, joined_at
+		SELECT device_id, device_name, bot_id, slug, name, avatar, color, description, role, enabled, joined_at, model
 		FROM bot_room_remote_members
 		WHERE room_thread_id = ?
 		ORDER BY joined_at ASC, rowid ASC`, roomID)
@@ -25,7 +25,7 @@ func (o *Orchestrator) listRemoteMembers(ctx context.Context, db *sql.DB, roomID
 		var m BotRoomMemberView
 		var avatar sql.NullString
 		var enabled int
-		if err := rows.Scan(&m.DeviceID, &m.DeviceName, &m.BotID, &m.Slug, &m.Name, &avatar, &m.Color, &m.Description, &m.Role, &enabled, &m.JoinedAt); err != nil {
+		if err := rows.Scan(&m.DeviceID, &m.DeviceName, &m.BotID, &m.Slug, &m.Name, &avatar, &m.Color, &m.Description, &m.Role, &enabled, &m.JoinedAt, &m.Model); err != nil {
 			return nil, err
 		}
 		if avatar.Valid && avatar.String != "" {
@@ -180,11 +180,15 @@ func upsertRemoteMemberTx(ctx context.Context, tx *sql.Tx, roomID string, in Rem
 	if in.Avatar != nil && *in.Avatar != "" {
 		avatar = *in.Avatar
 	}
-	var existingRole, joined string
+	var existingRole, joined, existingModel string
 	var exists int
 	err = tx.QueryRowContext(ctx, `
-		SELECT 1, role, joined_at FROM bot_room_remote_members
-		WHERE room_thread_id = ? AND device_id = ? AND bot_id = ?`, roomID, in.DeviceID, in.BotID).Scan(&exists, &existingRole, &joined)
+		SELECT 1, role, joined_at, model FROM bot_room_remote_members
+		WHERE room_thread_id = ? AND device_id = ? AND bot_id = ?`, roomID, in.DeviceID, in.BotID).Scan(&exists, &existingRole, &joined, &existingModel)
+	model := existingModel
+	if in.Model != nil {
+		model = strings.TrimSpace(*in.Model)
+	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return BotRoomMemberView{}, err
 	}
@@ -192,15 +196,15 @@ func upsertRemoteMemberTx(ctx context.Context, tx *sql.Tx, roomID string, in Rem
 		joined = now
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO bot_room_remote_members
-				(room_thread_id, device_id, device_name, bot_id, slug, name, avatar, color, description, role, enabled, joined_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			roomID, in.DeviceID, in.DeviceName, in.BotID, slug, name, avatar, color, strings.TrimSpace(in.Description), role, boolInt(enabled), joined, now)
+				(room_thread_id, device_id, device_name, bot_id, slug, name, avatar, color, description, role, enabled, model, joined_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			roomID, in.DeviceID, in.DeviceName, in.BotID, slug, name, avatar, color, strings.TrimSpace(in.Description), role, boolInt(enabled), model, joined, now)
 	} else {
 		_, err = tx.ExecContext(ctx, `
 			UPDATE bot_room_remote_members SET
-				device_name = ?, slug = ?, name = ?, avatar = ?, color = ?, description = ?, role = ?, enabled = ?, updated_at = ?
+				device_name = ?, slug = ?, name = ?, avatar = ?, color = ?, description = ?, role = ?, enabled = ?, model = ?, updated_at = ?
 			WHERE room_thread_id = ? AND device_id = ? AND bot_id = ?`,
-			in.DeviceName, slug, name, avatar, color, strings.TrimSpace(in.Description), role, boolInt(enabled), now,
+			in.DeviceName, slug, name, avatar, color, strings.TrimSpace(in.Description), role, boolInt(enabled), model, now,
 			roomID, in.DeviceID, in.BotID)
 	}
 	if err != nil {
@@ -209,7 +213,7 @@ func upsertRemoteMemberTx(ctx context.Context, tx *sql.Tx, roomID string, in Rem
 	m := BotRoomMemberView{
 		BotID: in.BotID, Slug: slug, Name: name, Avatar: in.Avatar, Color: color,
 		Description: strings.TrimSpace(in.Description), Role: role, Enabled: enabled,
-		JoinedAt: joined, DeviceID: in.DeviceID, DeviceName: in.DeviceName,
+		JoinedAt: joined, DeviceID: in.DeviceID, DeviceName: in.DeviceName, Model: model,
 		MemberKey: RemoteMemberKey(in.DeviceID, in.BotID), Remote: true,
 	}
 	return m, nil
@@ -298,6 +302,32 @@ func (o *Orchestrator) RemoveRemoteMember(ctx context.Context, roomID, deviceID,
 		return nil, berr(404, "Remote room member not found")
 	}
 	o.dropRoomLanes(ctx, roomID, RemoteMemberKey(deviceID, botID))
+	o.emitRoomChanged(ctx, roomID)
+	return o.GetRoom(ctx, roomID)
+}
+
+// SetRemoteMemberModel stores the model a person manually picked for one
+// remote member, in that member device's own "provider:model" form.
+// Empty clears the pick (the device's own bot/default decides again).
+// The next dispatched turn carries it; no restart anywhere.
+func (o *Orchestrator) SetRemoteMemberModel(ctx context.Context, roomID, deviceID, botID, model string) (*BotRoomSummary, error) {
+	if !o.IsRoom(ctx, roomID) {
+		return nil, berr(404, "Bot room not found")
+	}
+	db, err := o.Registry.db(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := db.ExecContext(ctx, `
+		UPDATE bot_room_remote_members SET model = ?, updated_at = ?
+		WHERE room_thread_id = ? AND device_id = ? AND bot_id = ?`,
+		strings.TrimSpace(model), nowISO(), roomID, deviceID, botID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, berr(404, "Remote room member not found")
+	}
 	o.emitRoomChanged(ctx, roomID)
 	return o.GetRoom(ctx, roomID)
 }

@@ -70,6 +70,7 @@ func EnsureTables(ctx context.Context, db *sql.DB) error {
 			description TEXT NOT NULL DEFAULT '',
 			role TEXT NOT NULL DEFAULT 'member',
 			enabled INTEGER NOT NULL DEFAULT 1,
+			model TEXT NOT NULL DEFAULT '',
 			joined_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY (room_thread_id, device_id, bot_id)
@@ -139,6 +140,18 @@ func EnsureTables(ctx context.Context, db *sql.DB) error {
 	}
 	if has == 0 {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE bots ADD COLUMN sort_order INTEGER`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
+	// The model a person manually picked for a remote member, chosen from
+	// that member device's own model list (T-421). Empty = the device's
+	// own bot/default model decides.
+	var hasModel int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('bot_room_remote_members') WHERE name = 'model'`).Scan(&hasModel); err != nil {
+		return err
+	}
+	if hasModel == 0 {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE bot_room_remote_members ADD COLUMN model TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
 		}
 	}

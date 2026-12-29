@@ -44,6 +44,16 @@ func (s *Server) registerRoomMessageRoutes(r *router.Registry) {
 // sendRoomUserMessage persists a human room message and wakes the room's
 // bots asynchronously, mirroring handleBotRoomSend for API clients.
 func (s *Server) sendRoomUserMessage(ctx context.Context, roomID, text string) (string, error) {
+	return s.sendRoomUserMessageID(ctx, roomID, text, "")
+}
+
+// sendRoomUserMessageID is sendRoomUserMessage with a caller-chosen
+// message id (a mirror device forwarding its optimistic id, so the sync
+// snapshot dedupes instead of doubling the message).
+func (s *Server) sendRoomUserMessageID(ctx context.Context, roomID, text, clientID string) (string, error) {
+	if s.Remote != nil && s.Remote.forwardRoomUserMessage(ctx, roomID, text, clientID) {
+		return roomID + "--" + clientID, nil
+	}
 	if s.DB() == nil {
 		s.openDB()
 	}
@@ -57,7 +67,10 @@ func (s *Server) sendRoomUserMessage(ctx context.Context, roomID, text string) (
 	if db == nil {
 		return "", errors.New("database unavailable")
 	}
-	uiID := dbrow.NewID()
+	uiID := clientID
+	if uiID == "" {
+		uiID = dbrow.NewID()
+	}
 	rowID := roomID + "--" + uiID
 	part := jsonx.NewObject()
 	part.Set("type", "text")
@@ -89,5 +102,8 @@ func (s *Server) sendRoomUserMessage(ctx context.Context, roomID, text string) (
 			log.Printf("[Bots] room %s: OnUserMessage: %v", roomID, err)
 		}
 	}()
+	if s.Remote != nil {
+		s.Remote.pushRoomSyncSoon(roomID)
+	}
 	return rowID, nil
 }

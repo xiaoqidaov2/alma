@@ -110,12 +110,13 @@ func (d Decision) JSON() *jsonx.Object {
 }
 
 type entry struct {
-	seq     uint64
-	request *jsonx.Object
-	thread  string // the thread that asked, which a grant is kept on
-	keys    []string
-	done    chan Decision
-	timer   *time.Timer
+	seq      uint64
+	request  *jsonx.Object
+	thread   string // the thread that asked, which a grant is kept on
+	keys     []string
+	done     chan struct{} // closed when the card settles; decision is set first
+	decision Decision
+	timer    *time.Timer
 }
 
 // Dispatcher holds the pending approvals and the grants.
@@ -139,6 +140,12 @@ type Dispatcher struct {
 	// Notify pushes a card that was just raised to the paired phones (the
 	// phone's notification); it must not block. nil sends none.
 	Notify func(request *jsonx.Object)
+	// RemoteApprover reports whether a card shown under the given thread
+	// will be forwarded to another computer where the owner can answer it
+	// (a remote room member's card relayed to the room host). Such a card
+	// waits even with no local window or phone, instead of being denied
+	// as no-window before the forwarder ever sees it. nil: never.
+	RemoteApprover func(shownThreadID string) bool
 
 	mu        sync.Mutex
 	pending   map[string]*entry
@@ -703,7 +710,7 @@ func (d *Dispatcher) Request(ctx context.Context, in Input) Decision {
 		req.Set("threadId", d.ShownThread(tid))
 	}
 
-	e := &entry{request: req, thread: tid, keys: keys, done: make(chan Decision, 1)}
+	e := &entry{request: req, thread: tid, keys: keys, done: make(chan struct{})}
 	d.mu.Lock()
 	if d.pending == nil {
 		d.pending = map[string]*entry{}
@@ -718,10 +725,12 @@ func (d *Dispatcher) Request(ctx context.Context, in Input) Decision {
 	})
 	stop := context.AfterFunc(ctx, func() { d.finalize(requestID, Decision{Reason: "aborted", Action: "deny"}) })
 	defer stop()
-	if listeners == 0 && (d.Phones == nil || !d.Phones()) {
+	shown, _ := req.Val("threadId").(string)
+	if listeners == 0 && (d.Phones == nil || !d.Phones()) && (d.RemoteApprover == nil || !d.RemoteApprover(shown)) {
 		// No window, no handoff client and no phone: nobody can answer.
 		d.finalize(requestID, Decision{Reason: "no-window", Action: "deny"})
-		return <-e.done
+		<-e.done
+		return e.decision
 	}
 	if d.Notify != nil {
 		d.Notify(req)
@@ -733,7 +742,73 @@ func (d *Dispatcher) Request(ctx context.Context, in Input) Decision {
 	ev.Set("type", "show")
 	ev.Set("request", req)
 	d.emit(ev, func() bool { return d.pending[requestID] == e })
-	return <-e.done
+	<-e.done
+	return e.decision
+}
+
+// Inject raises a card that was forwarded from another computer (a remote
+// room member's tool approval, relayed to the room's host so the owner can
+// answer it in the room). It deliberately bypasses Decide: the headless
+// policy and the channel skips are this machine's answer for its own
+// turns, and applying them here would silently approve (or refuse) a card
+// the owner was meant to see. A standing "Always Allow" grant for the
+// card's keys still answers at once, so granting in the room covers the
+// member's next cards too. req is the card as the other machine raised
+// it, with threadId already rewritten to the thread it belongs to here;
+// timeout mirrors the original card's. The card waits even with no
+// listener or paired phone right now — the owner opens the room when
+// they can — bounded by timeout and ctx.
+func (d *Dispatcher) Inject(ctx context.Context, req *jsonx.Object, timeout time.Duration) Decision {
+	requestID, _ := req.Val("requestId").(string)
+	if requestID == "" {
+		requestID = d.newRequestID()
+		req.Set("requestId", requestID)
+	}
+	in := InputFrom(req)
+	keys := policyKeys(in)
+	var db *sql.DB
+	if d.DB != nil {
+		db = d.DB()
+	}
+	tid, hasTID := in.threadID()
+	if d.granted(db, hasTID, keys) {
+		return Decision{RequestID: requestID, Approved: true, Reason: "approved", Action: "allow_always"}
+	}
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	e := &entry{request: req, thread: tid, keys: keys, done: make(chan struct{})}
+	d.mu.Lock()
+	if d.pending == nil {
+		d.pending = map[string]*entry{}
+	}
+	if existing, dup := d.pending[requestID]; dup {
+		// The same card forwarded twice: wait on the copy already on
+		// screen; its answer settles the member's card either way.
+		d.mu.Unlock()
+		<-existing.done
+		return existing.decision
+	}
+	d.seq++
+	e.seq = d.seq
+	d.pending[requestID] = e
+	d.mu.Unlock()
+	e.timer = time.AfterFunc(timeout, func() {
+		d.finalize(requestID, Decision{Reason: "timeout", Action: "deny"})
+	})
+	stop := context.AfterFunc(ctx, func() { d.finalize(requestID, Decision{Reason: "aborted", Action: "deny"}) })
+	defer stop()
+	if d.Notify != nil {
+		d.Notify(req)
+	}
+	endWait := d.waits.Begin(tid)
+	defer endWait()
+	ev := jsonx.NewObject()
+	ev.Set("type", "show")
+	ev.Set("request", req)
+	d.emit(ev, func() bool { return d.pending[requestID] == e })
+	<-e.done
+	return e.decision
 }
 
 // WaitState is whether a card of threadID waits for an answer now, and the
@@ -766,7 +841,8 @@ func (d *Dispatcher) settle(requestID string, out Decision, locked func(*entry))
 		e.timer.Stop()
 	}
 	out.RequestID = requestID
-	e.done <- out
+	e.decision = out
+	close(e.done)
 	ev := jsonx.NewObject()
 	ev.Set("type", "resolved")
 	ev.Set("decision", out.JSON())

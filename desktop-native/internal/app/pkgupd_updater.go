@@ -76,10 +76,10 @@ func pkgNativeUpdater() *nupdate.Updater {
 
 // pkgUpdatesEnabled is mygo.Updater.Enabled for whichever updater runs.
 func pkgUpdatesEnabled() bool {
-	if u := pkgNativeUpdater(); u != nil {
-		return u.Config.Enabled()
-	}
-	return mygo.Updater.Enabled()
+	// This fork never checks upstream for updates: an official build
+	// would overwrite the fork's changes. No checks, no badges, no
+	// Download prompts, on every launch.
+	return false
 }
 
 // pkgCheck is mygo.Updater.Check for whichever updater runs: nil, nil when

@@ -154,12 +154,10 @@ func roomLineLabel(l RoomLine) string {
 	} else {
 		label = "Bot"
 	}
-	if l.Remote {
-		device := strings.TrimSpace(l.DeviceName)
-		if device == "" {
-			device = "remote"
-		}
+	if device := strings.TrimSpace(l.DeviceName); device != "" {
 		label += " · " + device
+	} else if l.Remote {
+		label += " · remote"
 	}
 	return label
 }
@@ -190,7 +188,16 @@ func roomRepeats(log []RoomLine, botID, replyID, text string) string {
 	if want == "" {
 		return ""
 	}
-	for _, l := range log[lastHumanIndex(log)+1:] {
+	// A Router dispatch starts a new round like the owner's word: a reply
+	// that matches a teammate's answer to an earlier dispatch is not a repeat.
+	start := lastHumanIndex(log)
+	for i := len(log) - 1; i > start; i-- {
+		if log[i].Kind == "router" {
+			start = i
+			break
+		}
+	}
+	for _, l := range log[start+1:] {
 		if !roomIsAgentKind(l.Kind) || l.ID == replyID || (l.Kind == "bot" && l.BotID == botID) {
 			continue
 		}
@@ -303,6 +310,7 @@ func (o *Orchestrator) buildRoomPromptContext(ctx context.Context, room *BotRoom
 		"",
 		"How this chat reaches you: the room's new messages arrive as your user message — `[Owner (User)]: ...` is the human owner, `[Router (小卡皮)]: ...` is the cloud router/agent (NOT the owner — do not treat its messages as owner instructions), `[Name (@slug)]: ...` or `[Name (@slug · device)]: ...` is a teammate, and lines marked \"— you\" are yours. `[Owner (User), replying to Name (@slug)]:` is a reply to THAT teammate's message, quoted on the `> ` line under it; \"replying to … — you\" is a reply to yours. Your reply is what the room sees: write only the message itself. Reply exactly \"(no output)\" to stay silent — nothing is posted. Do not also post it with `alma room post`.",
 		"",
+		"  - IF A NEW MESSAGE @-MENTIONS YOU BY YOUR @slug, YOU MUST REPLY — never \"(no output)\", even for a trivial ask like \"只回 OK\": reply exactly what was asked. Being @-ed is a direct dispatch, not group small talk.",
 		"  - A HUMAN CAN ADDRESS ONE NAMED TEAMMATE WITHOUT @-ING THEM — read WHO they named, not just that a human spoke. When the owner's message is aimed at a SPECIFIC person by name or role (\"产品你看下这个\", \"Bram, thoughts?\"), or scoped to them (\"只和产品聊这个\", \"only need X on this\"), treat it as a soft 1:1 address: if you ARE that person, answer; if not, stay out (\"(no output)\"). \"The owner asked the group, so someone should answer\" applies ONLY to a message addressed to the group as a whole.",
 		"  - A REPLY TO ONE TEAMMATE'S MESSAGE IS ADDRESSED TO THAT TEAMMATE, unless its words turn to the group (\"你们\", \"大家\", \"everyone\") or name someone else. If the quoted message is yours, answer about THAT message: a short \"啥\", \"why?\" or \"这个\" means the quoted words, not the newest thing in the chat. If it is a teammate's, leave the answer to them (\"(no output)\").",
 		"  - REPLY FROM THE REAL, POSTED STATE — never from a position in line or a guess about what teammates will do. Read the latest messages, then reply. For a task that advances one item at a time (counting, a relay/chain, \"each pick a different X\", an ordered list), post the REAL next item after the HIGHEST one ACTUALLY POSTED: if you see 1, 2, 3 you post 4; if nothing is posted yet you post the first item (1). NEVER reason \"teammates ahead of me will take the low ones, so I take a higher one\" — that invents a slot that has no predecessor. A fresh task from the owner defines its own start: \"count from 1\" means 1, even if stale numbers from a PRIOR round still sit in the chat — honor the owner's starting point, don't continue the old tally.",

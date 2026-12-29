@@ -125,6 +125,25 @@ type BotRoomMember struct {
 	DeviceName string `json:"deviceName,omitempty"`
 	Remote     bool   `json:"remote,omitempty"`
 	Online     *bool  `json:"online,omitempty"`
+	// Model is the manually picked model for a remote member, in its
+	// own device's "provider:model" form.
+	Model string `json:"model,omitempty"`
+}
+
+// RemoteModelEntry is one model on a remote member's own machine.
+type RemoteModelEntry struct {
+	Key          string `json:"key"`
+	Name         string `json:"name,omitempty"`
+	ProviderName string `json:"providerName,omitempty"`
+}
+
+// BotRoomParticipant is a non-bot seat in a room: the owner, and the
+// router that dispatches to remote members. Rendered ahead of the bot
+// members so who is who reads at a glance.
+type BotRoomParticipant struct {
+	Kind   string `json:"kind"` // owner | router
+	Name   string `json:"name"`
+	Online bool   `json:"online"`
 }
 
 // BotGoalDecision is one key decision logged on the room's Goal Blackboard.
@@ -172,18 +191,22 @@ type BotGoal struct {
 
 // BotRoom is a multi-bot collaborative room bound 1:1 to a chat thread.
 type BotRoom struct {
-	ThreadID            string          `json:"threadId"`
-	Title               string          `json:"title"`
-	Description         string          `json:"description"`
-	Mode                string          `json:"mode"` // group (old rooms: manual | lead | roundtable)
-	LeadBotID           *string         `json:"leadBotId,omitempty"`
-	MaxConsecutiveTurns int             `json:"maxConsecutiveTurns"`
-	BudgetUsd           *float64        `json:"budgetUsd,omitempty"`
-	SpentUsd            float64         `json:"spentUsd"`
-	Paused              bool            `json:"paused"`
-	PauseReason         *string         `json:"pauseReason,omitempty"`
-	Members             []BotRoomMember `json:"members"`
-	Goal                *BotGoal        `json:"goal,omitempty"`
+	ThreadID            string               `json:"threadId"`
+	Title               string               `json:"title"`
+	Description         string               `json:"description"`
+	Mode                string               `json:"mode"` // group (old rooms: manual | lead | roundtable)
+	LeadBotID           *string              `json:"leadBotId,omitempty"`
+	MaxConsecutiveTurns int                  `json:"maxConsecutiveTurns"`
+	BudgetUsd           *float64             `json:"budgetUsd,omitempty"`
+	SpentUsd            float64              `json:"spentUsd"`
+	Paused              bool                 `json:"paused"`
+	PauseReason         *string              `json:"pauseReason,omitempty"`
+	Members             []BotRoomMember      `json:"members"`
+	Participants        []BotRoomParticipant `json:"participants,omitempty"`
+	JoinedRemote        bool                 `json:"joinedRemote,omitempty"`
+	HostDeviceID        string               `json:"hostDeviceId,omitempty"`
+	HostName            string               `json:"hostName,omitempty"`
+	Goal                *BotGoal             `json:"goal,omitempty"`
 	Runtime             struct {
 		SpeakingBotID *string  `json:"speakingBotId,omitempty"`
 		QueuedBotIDs  []string `json:"queuedBotIds"`
@@ -433,6 +456,41 @@ func (c *Client) RemoveRoomMember(ctx context.Context, threadID, botID string) (
 		return nil, err
 	}
 	return &out, nil
+}
+
+// RemoteMemberModels lists the models on a remote member's own machine.
+func (c *Client) RemoteMemberModels(ctx context.Context, threadID, deviceID, botID string) ([]RemoteModelEntry, error) {
+	var out struct {
+		Models []RemoteModelEntry `json:"models"`
+	}
+	path := "/api/rooms/" + url.PathEscape(threadID) + "/remote-members/" + url.PathEscape(deviceID) + "/" + url.PathEscape(botID) + "/models"
+	if err := c.do(ctx, "GET", path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Models, nil
+}
+
+// SetRemoteMemberModel stores the manually picked model for a remote
+// member; the next dispatched turn carries it.
+func (c *Client) SetRemoteMemberModel(ctx context.Context, threadID, deviceID, botID, model string) (*BotRoom, error) {
+	var out BotRoom
+	path := "/api/rooms/" + url.PathEscape(threadID) + "/remote-members/" + url.PathEscape(deviceID) + "/" + url.PathEscape(botID) + "/model"
+	if err := c.do(ctx, "PUT", path, map[string]any{"model": model}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// RemoteIdentity is this machine's own relay device identity.
+func (c *Client) RemoteIdentity(ctx context.Context) (deviceID, deviceName string, err error) {
+	var out struct {
+		DeviceID   string `json:"deviceId"`
+		DeviceName string `json:"deviceName"`
+	}
+	if err := c.do(ctx, "GET", "/api/remote/identity", nil, &out); err != nil {
+		return "", "", err
+	}
+	return out.DeviceID, out.DeviceName, nil
 }
 
 func (c *Client) PauseRoom(ctx context.Context, threadID, reason string) (*BotRoom, error) {

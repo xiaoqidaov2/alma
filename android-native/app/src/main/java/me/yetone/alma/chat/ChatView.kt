@@ -313,7 +313,8 @@ fun ChatView(
         if (app.bots.dmBot(model.threadId)?.isDefault != false) add(MenuItem("Rename", "pencil", enabled = app.status.isOnline && model.thread != null) {
             rename = RenameDraft.begin(model.threadId, model.title)
         })
-        if (showsModel) add(MenuItem("Change Model", "cpu") { showModelPicker = true })
+        // A room's models are per member, picked on the member (T-421).
+        if (showsModel && app.bots.room(model.threadId) == null) add(MenuItem("Change Model", "cpu") { showModelPicker = true })
         add(MenuItem(
             "Remove Duplicate Replies",
             "sparkles.rectangle.stack",

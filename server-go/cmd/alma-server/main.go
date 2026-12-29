@@ -7,7 +7,9 @@
 // Environment, beyond the Node server's own (ALMA_PORT, ALMA_DATA_DIR, ...):
 //
 //	ALMA_NODE_SERVER  the Node server entry (default: server.mjs next to this
-//	                  binary, else bin/server.mjs in the working directory)
+//	                  binary, else ../lib/server.mjs in the packaged layout
+//	                  (go/alma-server + lib/server.mjs), else bin/server.mjs
+//	                  in the working directory)
 //	ALMA_NODE_BIN     the node binary (default: node on PATH)
 //	ALMA_NODE_PORT    a fixed private port for the Node server (default: any)
 //	ALMA_GO_ROUTES    which route groups Go serves: all (default), off (pure
@@ -170,8 +172,20 @@ func nodeScript() string {
 		return s
 	}
 	if exe, err := os.Executable(); err == nil {
-		if p := filepath.Join(filepath.Dir(exe), "server.mjs"); fileExists(p) {
-			return p
+		dir := filepath.Dir(exe)
+		// Packaged layout: go/alma-server with lib/server.mjs beside go/.
+		// Without this the Node child crash-loops on /bin/server.mjs when
+		// the service has no working directory, and every Node-backed
+		// call (route/triage/notify) waits out its timeout — room
+		// replies took ~30s+ before a bot even woke.
+		for _, p := range []string{
+			filepath.Join(dir, "server.mjs"),
+			filepath.Join(dir, "..", "lib", "server.mjs"),
+			filepath.Join(dir, "..", "server.mjs"),
+		} {
+			if fileExists(p) {
+				return p
+			}
 		}
 	}
 	return filepath.Join("bin", "server.mjs")

@@ -252,6 +252,11 @@ func (a *App) settingsBots(c *ui.Context, p *theme.Palette) {
 			})
 		}
 
+		// Room members first: every member (this machine's and other
+		// machines') with its device and manual model, so configuring a
+		// member never means guessing which machine a botId belongs to.
+		a.botsRemoteCard(c, p, st)
+
 		// Card 2: Personal Bots Roster + Create
 		a2Card("settings-bots-roster", c.Key("bots-roster"), p, func() {
 			ui.Column(c).Gap(3.25).Children(func() {
@@ -485,6 +490,9 @@ func (a *App) settingsBots(c *ui.Context, p *theme.Palette) {
 		a.botsRoomsCard(c, p, st)
 
 		a.botDeleteDialog(c, p, "bots-del", &st.del, func(id string) { a.botsDelete(st, id) })
+		for i := range a.bots.rooms {
+			a.botRemoteModelDialog(c, p, &a.bots.rooms[i])
+		}
 		if st.rt != nil {
 			a.cronEditDialog(c, p, st.rt)
 			a.cronDeleteDialog(c, p, st.rt)

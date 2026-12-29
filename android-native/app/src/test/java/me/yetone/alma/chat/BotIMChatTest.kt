@@ -156,6 +156,29 @@ class BotIMChatTest {
         assertNotNull(rows[2])
     }
 
+    /** A Router dispatch (senderKind=router, role assistant, no botAuthor)
+     *  is neither the owner's bubble nor a bot's: it carries its own flag
+     *  and grouping key, so the view can name and tint it. */
+    @Test fun routerDispatchIsNotTheOwner() {
+        fun router(id: String, t: String, at: Instant) = ChatMessage(
+            id, "t1", MessageRole.Assistant, listOf(text(0, t)),
+            MessageMetadata(JsonValue.of("source" to "room-router", "senderKind" to "router")), at,
+        )
+        val rows = BotIMChat.rows(
+            listOf(
+                router("r1", "@dev run it", at(7, 0, 0)),
+                router("r2", "@dev and check", at(7, 0, 10)),
+                message("u", MessageRole.User, listOf(text(0, "hi")), at(7, 0, 20)),
+                message("b", MessageRole.Assistant, listOf(text(0, "ok")), at(7, 0, 30), bot("dev", "Developer")),
+            ),
+            zone, room = true,
+        ).filterNotNull()
+        assertEquals(listOf(true, true, false, false), rows.map { it.router })
+        assertEquals(listOf(false, false, true, false), rows.map { it.self })
+        assertEquals(listOf(true, false, true, true), rows.map { it.head })
+        assertEquals("router", BotIMChat.senderKey(rows[0].message, room = true))
+    }
+
     @Test fun aMessageWithAPictureIsShownEvenWithNoWords() {
         val m = message("a", MessageRole.Assistant, listOf(image(0)), at(7, 0), bot("luna", "Luna"))
         assertEquals("", BotIMChat.visibleText(m))

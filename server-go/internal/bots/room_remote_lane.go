@@ -110,6 +110,12 @@ func (o *Orchestrator) remoteLaneTurn(ctx context.Context, host RoomHost, r *roo
 		Files:            files,
 		DeviceID:         bot.DeviceID,
 	}
+	// Only the manually picked model travels. The room's or this host's
+	// default model names providers on THIS machine; sending it to the
+	// member's machine would pick a model that may not exist there.
+	if bot.Model != nil {
+		req.Model = strings.TrimSpace(*bot.Model)
+	}
 	if req.BotID == "" {
 		req.BotID = bot.ID
 	}
@@ -124,7 +130,7 @@ func (o *Orchestrator) remoteLaneTurn(ctx context.Context, host RoomHost, r *roo
 	if strings.TrimSpace(res.Error) != "" {
 		return laneOutcome{err: res.Error}, res.CostUsd
 	}
-	return laneOutcome{text: res.Text}, res.CostUsd
+	return laneOutcome{text: res.Text, remoteModel: res.Model}, res.CostUsd
 }
 
 func (o *Orchestrator) remoteLaneFailed(ctx context.Context, host RoomHost, r *roomRunner, room *BotRoomSummary, bot *BotProfile, errText string) {
@@ -138,7 +144,7 @@ func (o *Orchestrator) remoteLaneFailed(ctx context.Context, host RoomHost, r *r
 	stdlog.Printf("[Room] %s in %s: remote turn failed: %s", bot.Slug, room.ThreadID, firstLine(errText))
 	if notice {
 		host.PostRoomMessage(context.WithoutCancel(ctx), room.ThreadID,
-			fmt.Sprintf("%s can't reply: %s", bot.Name, firstLine(errText)),
+			remoteFailureNotice(bot.Name, errText),
 			nil, map[string]any{"type": "message", "status": "error", "title": bot.Name, "botId": bot.ID, "deviceId": bot.DeviceID}, "room-system")
 	}
 }
@@ -165,4 +171,27 @@ func (o *Orchestrator) RunLocalBotTurn(ctx context.Context, opts StartBotTurnOpt
 		cost = turnCost(ctx, host, out.data)
 	}
 	return out.text, "", out.model(opts.Model), cost
+}
+
+// remoteFailureNotice says what actually failed. A model quota running
+// out on the member's machine is not the device being offline; saying so
+// sent the owner hunting a connection problem that did not exist.
+func remoteFailureNotice(botName, errText string) string {
+	first := firstLine(errText)
+	low := strings.ToLower(errText)
+	switch {
+	case strings.Contains(low, "quota") || strings.Contains(low, "rate limit") ||
+		strings.Contains(low, "rate_limit") || strings.Contains(low, "too many requests") ||
+		(strings.Contains(low, "exceeded") && strings.Contains(low, "usage")):
+		return fmt.Sprintf("%s 模型额度用完，派单未执行（%s）", botName, first)
+	case strings.Contains(low, "model") && (strings.Contains(low, "not available") ||
+		strings.Contains(low, "not found") || strings.Contains(low, "unknown model") ||
+		strings.Contains(low, "does not exist")):
+		return fmt.Sprintf("%s 选的模型在它那台机器上不存在，派单未执行（%s）", botName, first)
+	case strings.Contains(low, "offline") || strings.Contains(low, "not connected") ||
+		(strings.Contains(low, "peer") && strings.Contains(low, "unreachable")):
+		return fmt.Sprintf("%s 所在设备离线，派单未送达（%s）", botName, first)
+	default:
+		return fmt.Sprintf("%s 派单失败（%s）", botName, first)
+	}
 }

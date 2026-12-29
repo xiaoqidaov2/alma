@@ -35,6 +35,9 @@ type BotRoomMemberView struct {
 	DeviceName string `json:"deviceName,omitempty"`
 	Remote     bool   `json:"remote,omitempty"`
 	Online     *bool  `json:"online,omitempty"`
+	// Model is the manually picked model for a remote member, in the
+	// member device's own "provider:model" form. Empty = not picked.
+	Model string `json:"model,omitempty"`
 }
 
 // BotRoomRuntime is a Room's live state. Every member thinks on its own,
@@ -49,24 +52,39 @@ type BotRoomRuntime struct {
 	ConsecutiveBotTurns int      `json:"consecutiveBotTurns"`
 }
 
+// BotRoomParticipant is a non-bot seat in a room: the owner and the
+// Router (小卡皮) that dispatches remote bots. Clients render them beside
+// the bot chips so all three parties are visible at a glance.
+type BotRoomParticipant struct {
+	Kind   string `json:"kind"` // owner | router
+	Name   string `json:"name"`
+	Online bool   `json:"online"`
+}
+
 // BotRoomSummary is the wire shape returned by /api/rooms*.
 type BotRoomSummary struct {
-	ThreadID            string              `json:"threadId"`
-	Title               string              `json:"title"`
-	Description         string              `json:"description"`
-	Mode                string              `json:"mode"` // group (old rooms: manual | lead | roundtable)
-	LeadBotID           *string             `json:"leadBotId,omitempty"`
-	MaxConsecutiveTurns int                 `json:"maxConsecutiveTurns"`
-	BudgetUsd           *float64            `json:"budgetUsd,omitempty"`
-	SpentUsd            float64             `json:"spentUsd"`
-	Paused              bool                `json:"paused"`
-	PauseReason         *string             `json:"pauseReason,omitempty"`
-	ActiveGoalID        *string             `json:"activeGoalId,omitempty"`
-	CreatedAt           string              `json:"createdAt"`
-	UpdatedAt           string              `json:"updatedAt"`
-	Members             []BotRoomMemberView `json:"members"`
-	Goal                *BotGoal            `json:"goal,omitempty"`
-	Runtime             BotRoomRuntime      `json:"runtime"`
+	ThreadID            string               `json:"threadId"`
+	Title               string               `json:"title"`
+	Description         string               `json:"description"`
+	Mode                string               `json:"mode"` // group (old rooms: manual | lead | roundtable)
+	LeadBotID           *string              `json:"leadBotId,omitempty"`
+	MaxConsecutiveTurns int                  `json:"maxConsecutiveTurns"`
+	BudgetUsd           *float64             `json:"budgetUsd,omitempty"`
+	SpentUsd            float64              `json:"spentUsd"`
+	Paused              bool                 `json:"paused"`
+	PauseReason         *string              `json:"pauseReason,omitempty"`
+	ActiveGoalID        *string              `json:"activeGoalId,omitempty"`
+	CreatedAt           string               `json:"createdAt"`
+	UpdatedAt           string               `json:"updatedAt"`
+	Members             []BotRoomMemberView  `json:"members"`
+	Participants        []BotRoomParticipant `json:"participants"`
+	Goal                *BotGoal             `json:"goal,omitempty"`
+	// JoinedRemote marks a mirror of a room hosted on another device
+	// (this device's bots joined it remotely); HostName is that device.
+	JoinedRemote bool           `json:"joinedRemote,omitempty"`
+	HostDeviceID string         `json:"hostDeviceId,omitempty"`
+	HostName     string         `json:"hostName,omitempty"`
+	Runtime      BotRoomRuntime `json:"runtime"`
 }
 
 // CreateRoomInput creates a new collaborative Bot Room bound 1:1 to a thread.
@@ -218,7 +236,8 @@ type Orchestrator struct {
 	// and presence tells the roster who is online.
 	remoteMu       sync.Mutex
 	remoteRunner   RemoteTurnRunner
-	remotePresence func(deviceID string) (online bool, known bool)
+	remotePresence func(deviceID string) (online bool, deviceName string, known bool)
+	localDevice    func() (deviceID, deviceName string)
 }
 
 // NewOrchestrator constructs an Orchestrator with its own GoalBoard and TurnTokenStore.
@@ -412,11 +431,23 @@ func (o *Orchestrator) GetRoom(ctx context.Context, threadID string) (*BotRoomSu
 		if !validRoles[role] {
 			role = "member"
 		}
-		r.Members = append(r.Members, BotRoomMemberView{
+		mv := BotRoomMemberView{
 			BotID: bot.ID, Slug: bot.Slug, Name: bot.Name, Avatar: bot.Avatar,
 			Color: bot.Color, Description: bot.Description, Role: role,
 			Enabled: bot.Enabled, JoinedAt: m.joinedAt,
-		})
+		}
+		if bot.Model != nil {
+			mv.Model = strings.TrimSpace(*bot.Model)
+		}
+		if o.localDevice != nil {
+			mv.DeviceID, mv.DeviceName = o.localDevice()
+			if mv.DeviceID != "" {
+				mv.MemberKey = RemoteMemberKey(mv.DeviceID, mv.BotID)
+			}
+			on := true
+			mv.Online = &on
+		}
+		r.Members = append(r.Members, mv)
 	}
 	remoteMembers, err := o.listRemoteMembers(ctx, db, threadID)
 	if err != nil {
@@ -424,13 +455,24 @@ func (o *Orchestrator) GetRoom(ctx context.Context, threadID string) (*BotRoomSu
 	}
 	for _, m := range remoteMembers {
 		if o.remotePresence != nil {
-			if online, known := o.remotePresence(m.DeviceID); known {
+			if online, deviceName, known := o.remotePresence(m.DeviceID); known {
 				v := online
 				m.Online = &v
+				if m.DeviceName == "" {
+					m.DeviceName = deviceName
+				}
 			}
 		}
 		r.Members = append(r.Members, m)
 	}
+	r.Participants = []BotRoomParticipant{
+		{Kind: "owner", Name: "Owner (User)", Online: true},
+		{Kind: "router", Name: "Router (小卡皮)", Online: true},
+	}
+	// A mirrored room (hosted on another device) carries the host's
+	// roster/seats snapshot in bot_room_joined; the local member tables
+	// know nothing about the host's bots.
+	applyJoinedSnapshot(ctx, db, &r)
 	r.Goal, _ = o.Goals.GetActiveGoal(ctx, threadID)
 
 	r.Runtime = o.roomRuntime(threadID)
@@ -1605,6 +1647,9 @@ func (o *Orchestrator) memberProfiles(ctx context.Context, room *BotRoomSummary)
 			continue
 		}
 		if b, _ := o.Registry.GetBot(ctx, m.BotID); b != nil && b.Enabled {
+			if o.localDevice != nil {
+				b.DeviceID, b.DeviceName = o.localDevice()
+			}
 			out = append(out, *b)
 		}
 	}
@@ -1619,11 +1664,16 @@ func remoteBotProfile(m BotRoomMemberView) BotProfile {
 	if id == "" {
 		id = RemoteMemberKey(m.DeviceID, m.BotID)
 	}
-	return BotProfile{
+	p := BotProfile{
 		ID: id, RemoteBotID: m.BotID, Slug: m.Slug, Name: m.Name, Avatar: m.Avatar,
 		Color: m.Color, Description: m.Description, Enabled: m.Enabled,
 		DeviceID: m.DeviceID, DeviceName: m.DeviceName, Remote: true,
 	}
+	if strings.TrimSpace(m.Model) != "" {
+		model := strings.TrimSpace(m.Model)
+		p.Model = &model
+	}
+	return p
 }
 
 func memberKeyFor(m BotRoomMemberView) string {

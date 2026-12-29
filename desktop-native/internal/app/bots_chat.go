@@ -44,14 +44,18 @@ func (a *App) botAuthorBadge(c *ui.Context, p *theme.Palette, m *api.Message, st
 		botAvatarLive(c.Key("av"), p, ba.Avatar, colorHex, seed, 18, a.botMessageMood(m, streaming, last), "msg-"+m.ID, false)
 		ui.Text(c, ba.Name).FontSize(textXs).FontWeight(600).LineHeight(lhXs).TextColor(p.Foreground).Unselectable()
 		// What wrote it, once the server says; the handle before that.
-		by := botRanLabel(ba.Name, ba.Harness, ba.ModelName)
+		modelName := ba.ModelName
+		if modelName == "" {
+			modelName = ba.Model
+		}
+		by := botRanLabel(ba.Name, ba.Harness, modelName)
 		if by == "" && ba.Slug != "" {
 			by = "@" + ba.Slug
 		}
 		if by != "" {
 			ui.Text(c, by).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).MaxLines(1).Ellipsis("…").Shrink(1).MinWidth(0).Unselectable()
 		}
-		if ba.Remote && ba.DeviceName != "" {
+		if ba.DeviceName != "" {
 			ui.Text(c, "· "+ba.DeviceName).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).MaxLines(1).Ellipsis("…").Shrink(1).MinWidth(0).Unselectable()
 		}
 	})
@@ -227,11 +231,10 @@ func peerBotID(ba api.BotAuthorMeta) string {
 // botCapsuleAuthor is a room member as the capsule draws it: its profile when
 // the roster has one, else the member the room carries.
 func (a *App) botCapsuleAuthor(room *api.BotRoom, botID string) (api.BotAuthorMeta, bool) {
-	if b := a.botByID(botID); b != nil {
-		return botAuthorMetaOf(b), true
-	}
+	// Member identity is device+bot: a same-named bot on another machine
+	// (alma here, alma there) must never resolve to this machine's bot.
 	for _, m := range room.Members {
-		if botRoomMemberKey(m) != botID && m.BotID != botID {
+		if botRoomMemberKey(m) != botID && (m.Remote || m.BotID != botID) {
 			continue
 		}
 		color := m.Color
@@ -248,6 +251,9 @@ func (a *App) botCapsuleAuthor(room *api.BotRoom, botID string) (api.BotAuthorMe
 func botRoomMemberKey(m api.BotRoomMember) string {
 	if m.MemberKey != "" {
 		return m.MemberKey
+	}
+	if m.DeviceID != "" {
+		return m.DeviceID + ":" + m.BotID
 	}
 	return m.BotID
 }
@@ -276,10 +282,19 @@ func (a *App) botRoomBanner(c *ui.Context, p *theme.Palette, ts *threadState) {
 		ui.Row(c).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Wrap().Children(func() {
 			// Member chips
 			ui.Row(c).AlignItems(ui.Center).Gap(5.5).Wrap().Grow(1).MinWidth(0).Children(func() {
+				// Owner/Router seats first, as on the phone: who is who
+				// before the bots. A seat is not a bot, so no editor opens.
+				for _, seat := range room.Participants {
+					ui.Row(c.Key("rm-seat-"+seat.Kind)).Padding(2.5, 8).Gap(5).AlignItems(ui.Center).
+						Radius(999).Background(p.Muted.Alpha(.45)).Border(1, p.Border.Alpha(.6)).Children(func() {
+						teamPresence(c.Key("dot"), p, seat.Online)
+						ui.Text(c, seat.Name).FontSize(textXs).LineHeight(lhXs).TextColor(p.Foreground).Unselectable()
+					})
+				}
 				for _, m := range room.Members {
 					col := botReadableAccent(botAccentColor(m.Color, ui.Hex(botAvatarDefaultColor)), p)
 					key := botRoomMemberKey(m)
-					isSpeaking := thinking[key] || thinking[m.BotID]
+					isSpeaking := thinking[key] || (!m.Remote && thinking[m.BotID])
 					bg := p.Muted.Alpha(.45)
 					border := p.Border.Alpha(.6)
 					if isSpeaking {
@@ -293,7 +308,18 @@ func (a *App) botRoomBanner(c *ui.Context, p *theme.Palette, ts *threadState) {
 					}
 					chip.Background(bg).Transition(colorFade(hoverDuration))
 					if chip.Clicked() {
-						a.botsOpenEditor(m.BotID) // its model and the rest
+						// Remote is host-relative, not viewer-relative:
+						// on a member device its own bot is the "remote"
+						// one and the host's bot looks local. Route by
+						// device identity: any member with a device
+						// opens that device's model picker; the server
+						// resolves self vs peer. Never open the local
+						// editor by botId for a room member.
+						if m.DeviceID != "" {
+							a.botRemoteModelOpen(room, &m)
+						} else {
+							a.botsOpenEditor(m.BotID)
+						}
 					}
 					a.botRoomMemberTip(c, p, chip, room, &m)
 					chip.Children(func() {
@@ -308,7 +334,7 @@ func (a *App) botRoomBanner(c *ui.Context, p *theme.Palette, ts *threadState) {
 							}
 						})
 						label := m.Name
-						if m.Remote && m.DeviceName != "" {
+						if m.DeviceName != "" {
 							label += " · " + m.DeviceName
 						}
 						label += botRoomRoleSuffix(room.Mode, m.Role)
@@ -431,6 +457,7 @@ func (a *App) botRoomBanner(c *ui.Context, p *theme.Palette, ts *threadState) {
 		}
 	})
 	a.botRoomCreateDialog(c, p, room)
+	a.botRemoteModelDialog(c, p, room)
 }
 
 func (a *App) botRoomGoalBoard(c *ui.Context, p *theme.Palette, room *api.BotRoom, g *api.BotGoal) {
@@ -633,6 +660,13 @@ func (a *App) sbBotsGroups(c *ui.Context, p *theme.Palette) {
 					ui.Icon(c, luHash).Size(13, 13).TextColor(p.MutedForeground.Alpha(0.75))
 				})
 				sbBotsRowText(c, p, room.Title, active)
+				if room.JoinedRemote {
+					label := room.HostName
+					if label == "" {
+						label = "远程"
+					}
+					ui.Text(c, label).FontSize(mgTextSub).LineHeight(1.4).TextColor(p.MutedForeground).Shrink(0)
+				}
 				ui.Text(c, fmt.Sprintf("%d", len(room.Members))).FontSize(mgTextSub).LineHeight(1.4).TextColor(p.MutedForeground).Shrink(0)
 			})
 		}

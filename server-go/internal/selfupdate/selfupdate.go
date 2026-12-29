@@ -86,15 +86,11 @@ func ModeOf(env string, general *jsonx.Object) Mode {
 	case "1", "on", "true", "yes", "install":
 		return ModeInstall
 	}
-	if general != nil {
-		if general.Val("updateSchedule") == "manual" {
-			return ModeOff
-		}
-		if general.Val("autoRestartUpdates") == false {
-			return ModeDownload
-		}
-	}
-	return ModeInstall
+	// This fork never self-updates from upstream: a newer official build
+	// would overwrite the fork. Only an explicit ALMA_AUTO_UPDATE=on /
+	// install / download (handled above) re-enables it.
+	_ = general
+	return ModeOff
 }
 
 var versionRe = lazyre.New(`^v?(\d+)\.(\d+)\.(\d+)$`)

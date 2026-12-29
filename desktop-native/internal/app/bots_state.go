@@ -56,7 +56,12 @@ type botsState struct {
 	newRoom botsNewRoom
 	// roomCreate is a room's "Create Bot…" dialog (bots_room_create.go).
 	roomCreate botRoomCreate
-	order      botsOrder // bots_order.go
+	// remoteModel is the remote member model picker (bots_remote_model.go).
+	remoteModel botRemoteModel
+	// selfDeviceID is this machine's relay device id, for telling a
+	// member on this machine from a same-named bot on another.
+	selfDeviceID string
+	order        botsOrder // bots_order.go
 }
 
 func (a *App) botsEnsureMaps() {
@@ -92,6 +97,7 @@ func (a *App) botsRefresh() {
 		rooms, roomsErr := client.ListRooms(a.ctx)
 		templates, _ := client.ListBotTemplates(a.ctx)
 		groupsRes, _ := client.ListGroupTargets(a.ctx)
+		selfID, _, _ := client.RemoteIdentity(a.ctx)
 		a.update(func() {
 			a.bots.loading = false
 			if started.Before(a.bots.changedAt) {
@@ -99,6 +105,9 @@ func (a *App) botsRefresh() {
 				return
 			}
 			a.bots.loaded = true
+			if selfID != "" {
+				a.bots.selfDeviceID = selfID
+			}
 			a.bots.loadedAt = time.Now()
 			if f := botsFailure(botsErr, roomsErr); f != a.bots.failure {
 				if a.bots.failure = f; f != "" {
@@ -236,6 +245,23 @@ func (a *App) sbBotCardThread(threadID string) bool {
 		}
 	}
 	return false
+}
+
+// botRoomThreadSeen reloads the rooms list when a thread event carries
+// the botRoom mark but the Rooms group does not know the thread yet: a
+// mirrored room hosted on another device arrives as a plain
+// thread_updated, and without this it sat in the chat list (no #, no
+// member count) instead of under Rooms until the next restart.
+func (a *App) botRoomThreadSeen(t api.Thread) {
+	if len(t.Metadata) == 0 || a.botRoomFor(t.ID) != nil {
+		return
+	}
+	var md struct {
+		BotRoom bool `json:"botRoom"`
+	}
+	if json.Unmarshal(t.Metadata, &md) == nil && md.BotRoom {
+		a.botsChanged()
+	}
 }
 
 // botsChanged reads the bots again after a change made here. A list already

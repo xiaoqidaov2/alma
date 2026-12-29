@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -105,6 +106,9 @@ func (s *Server) registerRoomRemoteRoutes(r *router.Registry) {
 		if err := json.Unmarshal(body, &in); err != nil {
 			return remoteWriteErr(w, req, 400, "invalid body")
 		}
+		if in.DeviceName == "" && in.DeviceID != "" {
+			in.DeviceName = s.Remote.deviceNameFor(req.Context(), in.DeviceID)
+		}
 		room, err := s.Bots.AddRemoteMember(req.Context(), router.Param(req, "threadId"), in)
 		if err != nil {
 			return remoteWriteErr(w, req, 400, err.Error())
@@ -120,6 +124,38 @@ func (s *Server) registerRoomRemoteRoutes(r *router.Registry) {
 		httpx.JSON(w, req, http.StatusOK, room)
 		return nil
 	})
+	// Configuring a remote bot's model: the list comes from that bot's
+	// own machine over the peer channel, and the pick is stored on the
+	// room roster so the next dispatched turn carries it.
+	r.Handle(http.MethodGet, "/api/rooms/:threadId/remote-members/:deviceId/:botId/models", group, false, func(w http.ResponseWriter, req *http.Request, _ []byte, _ bool) error {
+		if !s.Bots.IsRoom(req.Context(), router.Param(req, "threadId")) {
+			return remoteWriteErr(w, req, 404, "Bot room not found")
+		}
+		models, err := s.Remote.fetchRemoteModels(req.Context(), router.Param(req, "deviceId"), router.Param(req, "botId"))
+		if err != nil {
+			status := 502
+			if errors.Is(err, mobilerelay.ErrPeerOffline) {
+				status = 502
+			}
+			return remoteWriteErr(w, req, status, err.Error())
+		}
+		httpx.JSON(w, req, http.StatusOK, map[string]any{"models": models})
+		return nil
+	})
+	r.Handle(http.MethodPut, "/api/rooms/:threadId/remote-members/:deviceId/:botId/model", group, true, func(w http.ResponseWriter, req *http.Request, body []byte, _ bool) error {
+		var in struct {
+			Model string `json:"model"`
+		}
+		if err := json.Unmarshal(body, &in); err != nil {
+			return remoteWriteErr(w, req, 400, "invalid body")
+		}
+		room, err := s.Remote.setMemberModel(req.Context(), router.Param(req, "threadId"), router.Param(req, "deviceId"), router.Param(req, "botId"), in.Model)
+		if err != nil {
+			return remoteWriteErr(w, req, 404, err.Error())
+		}
+		httpx.JSON(w, req, http.StatusOK, room)
+		return nil
+	})
 	r.Handle(http.MethodPost, "/api/rooms/:threadId/router-post", group, true, func(w http.ResponseWriter, req *http.Request, body []byte, _ bool) error {
 		var in struct {
 			Text string `json:"text"`
@@ -129,7 +165,17 @@ func (s *Server) registerRoomRemoteRoutes(r *router.Registry) {
 		if err != nil {
 			return remoteWriteErr(w, req, 400, err.Error())
 		}
+		s.Remote.pushRoomSyncSoon(router.Param(req, "threadId"))
 		httpx.JSON(w, req, http.StatusOK, map[string]any{"ok": true, "messageId": id})
+		return nil
+	})
+	r.Handle(http.MethodPost, "/api/rooms/:threadId/remote-sync", group, true, func(w http.ResponseWriter, req *http.Request, _ []byte, _ bool) error {
+		roomID := router.Param(req, "threadId")
+		if !s.Bots.IsRoom(req.Context(), roomID) {
+			return remoteWriteErr(w, req, 404, "Bot room not found")
+		}
+		go s.Remote.pushRoomSync(context.Background(), roomID)
+		httpx.JSON(w, req, http.StatusOK, map[string]any{"ok": true})
 		return nil
 	})
 	r.Handle(http.MethodGet, "/api/remote/identity", group, false, func(w http.ResponseWriter, req *http.Request, _ []byte, _ bool) error {
