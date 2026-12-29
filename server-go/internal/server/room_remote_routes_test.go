@@ -113,21 +113,32 @@ func TestRoomRemoteIncomingTurnDedupsRequestID(t *testing.T) {
 	// Duplicate request ID while the turn is active: no second execution.
 	s.Remote.handleIncomingTurn(pf, raw)
 	close(release)
-	waitForCondition(t, 2*time.Second, func() bool { return len(peer.sentFrames()) >= 1 })
+	// Turn-acks precede results now; wait for the result frame itself.
+	waitForCondition(t, 2*time.Second, func() bool {
+		for _, f := range peer.sentFrames() {
+			if strings.Contains(f.payload, roomremote.KindRoomTurnResult) {
+				return true
+			}
+		}
+		return false
+	})
 	if calls.Load() != 1 {
 		t.Fatalf("executions = %d, want 1", calls.Load())
 	}
-	frames := peer.sentFrames()
 	var res roomremote.TurnResult
-	if err := roomremote.DecodePeer([]byte(frames[0].payload), &res); err != nil {
-		t.Fatal(err)
+	for _, f := range peer.sentFrames() {
+		if strings.Contains(f.payload, roomremote.KindRoomTurnResult) {
+			if err := roomremote.DecodePeer([]byte(f.payload), &res); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	if !res.OK || res.RequestID != "same-id" || res.Text != "once" {
 		t.Fatalf("result = %+v", res)
 	}
 	// Duplicate after completion returns the cached result without running again.
 	s.Remote.handleIncomingTurn(pf, raw)
-	waitForCondition(t, 2*time.Second, func() bool { return len(peer.sentFrames()) >= 2 })
+	waitForCondition(t, 2*time.Second, func() bool { return len(peer.sentFrames()) >= 4 })
 	if calls.Load() != 1 {
 		t.Fatalf("cached duplicate re-ran: %d", calls.Load())
 	}

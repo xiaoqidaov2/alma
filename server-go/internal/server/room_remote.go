@@ -41,8 +41,19 @@ type roomRemoteService struct {
 	modelsWait   map[string]chan roomremote.ModelsResult
 	modelSetWait map[string]chan roomremote.ModelSetResult
 
+	dispatchWake chan struct{}
+
 	presenceMu sync.RWMutex
 	presence   map[string]presenceEntry
+
+	attachMu        sync.Mutex
+	attachHaveWait  map[string]chan roomremote.AttachmentHaveResult
+	attachChunkWait map[string]chan roomremote.AttachmentChunkAck
+
+	heartbeatMu sync.Mutex
+	heartbeats  map[string]*heartbeatEntry
+	pongWait    map[string]chan roomremote.Pong
+	pingSeq     uint64
 
 	approvalMu         sync.Mutex
 	activeTurns        map[string]*activeTurnRoute
@@ -52,12 +63,13 @@ type roomRemoteService struct {
 
 func newRoomRemoteService(s *Server) *roomRemoteService {
 	svc := &roomRemoteService{
-		s:        s,
-		turnWait: map[string]chan roomremote.TurnResult{},
-		joinWait: map[string]chan roomremote.JoinResult{},
-		presence: map[string]presenceEntry{},
+		s:            s,
+		dispatchWake: make(chan struct{}, 1),
+		turnWait:     map[string]chan roomremote.TurnResult{},
+		joinWait:     map[string]chan roomremote.JoinResult{},
+		presence:     map[string]presenceEntry{},
 	}
-	svc.store = &roomremote.Store{DB: func() *sql.DB { return s.DB() }}
+	svc.store = &roomremote.Store{DB: func() *sql.DB { return s.DB() }, Dir: s.cfg.DataDir}
 	svc.peerFunc = func() roomPeer {
 		if s.Relay == nil {
 			return nil
@@ -81,8 +93,12 @@ func (svc *roomRemoteService) attach() {
 	}
 	svc.watchApprovals()
 	go svc.syncLoop()
+	go svc.dispatchLoop()
+	go svc.heartbeatLoop()
 	svc.s.Bots.SetRemoteRunner(svc)
 	svc.s.Bots.SetRemotePresence(svc.online)
+	svc.s.Bots.SetRemotePresenceState(svc.presenceState)
+	svc.s.Bots.SetRemoteQueueCounts(svc.queueCounts)
 	svc.s.Bots.SetLocalDevice(func() (string, string) {
 		p := svc.peer()
 		if p == nil {
@@ -331,6 +347,8 @@ func (svc *roomRemoteService) handlePeer(pf mobilerelay.PeerFrame) {
 	}
 	svc.presence[pf.From] = e
 	svc.presenceMu.Unlock()
+	svc.notePeerFrame(pf.From)
+	svc.wakeDispatcher()
 	payload := pf.S
 	if payload == "" && pf.B != "" {
 		payload = pf.B
@@ -346,8 +364,33 @@ func (svc *roomRemoteService) handlePeer(pf mobilerelay.PeerFrame) {
 	case roomremote.KindRoomTurnResult:
 		var res roomremote.TurnResult
 		if roomremote.DecodePeer([]byte(payload), &res) == nil {
-			svc.resolveTurn(res)
+			svc.onTurnResult(res)
 		}
+	case roomremote.KindRoomTurnAck:
+		var ack roomremote.TurnAck
+		if roomremote.DecodePeer([]byte(payload), &ack) == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if _, err := svc.db(ctx); err == nil {
+				_ = svc.store.MarkDispatchAcked(ctx, ack.RequestID)
+			}
+			cancel()
+		}
+	case roomremote.KindRoomPing:
+		svc.handlePing(pf, []byte(payload))
+	case roomremote.KindRoomPong:
+		svc.handlePong(pf, []byte(payload))
+	case roomremote.KindRoomAttachmentHave:
+		svc.handleAttachmentHave(pf, []byte(payload))
+	case roomremote.KindRoomAttachmentHaveResult:
+		svc.resolveAttachmentHave([]byte(payload))
+	case roomremote.KindRoomAttachmentChunk:
+		svc.handleAttachmentChunk(pf, []byte(payload))
+	case roomremote.KindRoomAttachmentChunkAck:
+		svc.resolveAttachmentChunkAck([]byte(payload))
+	case roomremote.KindRoomAttachmentPull:
+		svc.handleAttachmentPull(pf, []byte(payload))
+	case roomremote.KindRoomAuditEvent:
+		svc.handleAuditEvent(pf, []byte(payload))
 	case roomremote.KindRoomJoin:
 		svc.handleIncomingJoin(pf, []byte(payload))
 	case roomremote.KindRoomJoinResult:
@@ -387,18 +430,7 @@ func (svc *roomRemoteService) handlePeer(pf mobilerelay.PeerFrame) {
 	}
 }
 
-func (svc *roomRemoteService) resolveTurn(res roomremote.TurnResult) {
-	svc.pendingMu.Lock()
-	ch := svc.turnWait[res.RequestID]
-	delete(svc.turnWait, res.RequestID)
-	svc.pendingMu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- res:
-		default:
-		}
-	}
-}
+func (svc *roomRemoteService) resolveTurn(res roomremote.TurnResult) { svc.onTurnResult(res) }
 
 func (svc *roomRemoteService) resolveJoin(res roomremote.JoinResult) {
 	svc.pendingMu.Lock()

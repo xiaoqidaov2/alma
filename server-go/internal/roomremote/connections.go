@@ -55,6 +55,8 @@ type JoinLink struct {
 type Store struct {
 	DB  func() *sql.DB
 	Now func() time.Time
+	// Dir is the data dir; attachment bytes live under Dir/room_attachments.
+	Dir string
 }
 
 func (s *Store) clock() time.Time {
@@ -99,7 +101,16 @@ func EnsureTables(ctx context.Context, db *sql.DB) error {
 	if _, err = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_bot_room_connections_room ON bot_room_connections(room_thread_id)`); err != nil {
 		return err
 	}
-	return ensureJoinedTables(ctx, db)
+	if err := ensureJoinedTables(ctx, db); err != nil {
+		return err
+	}
+	if err := ensureDispatchTables(ctx, db); err != nil {
+		return err
+	}
+	if err := ensureAttachmentTables(ctx, db); err != nil {
+		return err
+	}
+	return ensureAuditTables(ctx, db)
 }
 
 func randomToken() (string, error) {

@@ -267,6 +267,8 @@ data class Part(
     val mediaType: String? = null,
     val url: String? = null,
     val filename: String? = null,
+    /** Room attachment content hash (stage 3.2); may arrive without a url. */
+    val sha256: String? = null,
     val toolName: String? = null,
     val toolCallId: String? = null,
     val input: JsonValue = JsonValue.Null,
@@ -290,7 +292,12 @@ data class Part(
         }
     val isDone: Boolean get() = state == "done" || state == null
 
-    fun withThread(id: String) = copy(threadIdHint = id)
+    fun withThread(id: String): Part {
+        // Hash-only room attachment: this device's endpoint serves or
+        // pulls the bytes, so the viewer opens the real file.
+        val filled = if (url.isNullOrEmpty() && !sha256.isNullOrEmpty()) "/api/rooms/$id/attachments/$sha256" else url
+        return copy(threadIdHint = id, url = filled)
+    }
 
     companion object {
         fun from(json: JsonValue, index: Int = 0): Part {
@@ -314,6 +321,7 @@ data class Part(
                 mediaType = json["mediaType"]?.string,
                 url = json["url"]?.string,
                 filename = json["filename"]?.string,
+                sha256 = json["sha256"]?.string,
                 toolName = toolName,
                 toolCallId = json["toolCallId"]?.string,
                 input = json["input"] ?: json["rawInput"] ?: JsonValue.Null,

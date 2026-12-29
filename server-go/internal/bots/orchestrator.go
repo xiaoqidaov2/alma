@@ -38,6 +38,11 @@ type BotRoomMemberView struct {
 	// Model is the manually picked model for a remote member, in the
 	// member device's own "provider:model" form. Empty = not picked.
 	Model string `json:"model,omitempty"`
+	// PresenceState is online | suspect | offline | unknown from the
+	// heartbeat probe; suspect renders as 疑似离线, never plain online.
+	PresenceState string `json:"presenceState,omitempty"`
+	// QueuedCount is persisted host dispatches waiting for this member.
+	QueuedCount int `json:"queuedCount,omitempty"`
 }
 
 // BotRoomRuntime is a Room's live state. Every member thinks on its own,
@@ -234,10 +239,12 @@ type Orchestrator struct {
 
 	// Remote devices (room_remote.go): turns run on the member's computer,
 	// and presence tells the roster who is online.
-	remoteMu       sync.Mutex
-	remoteRunner   RemoteTurnRunner
-	remotePresence func(deviceID string) (online bool, deviceName string, known bool)
-	localDevice    func() (deviceID, deviceName string)
+	remoteMu            sync.Mutex
+	remoteRunner        RemoteTurnRunner
+	remotePresence      func(deviceID string) (online bool, deviceName string, known bool)
+	remotePresenceState func(deviceID string) string
+	remoteQueueCounts   func(roomID string) map[string]int
+	localDevice         func() (deviceID, deviceName string)
 }
 
 // NewOrchestrator constructs an Orchestrator with its own GoalBoard and TurnTokenStore.
@@ -453,7 +460,17 @@ func (o *Orchestrator) GetRoom(ctx context.Context, threadID string) (*BotRoomSu
 	if err != nil {
 		return nil, err
 	}
+	var queueCounts map[string]int
+	if o.remoteQueueCounts != nil {
+		queueCounts = o.remoteQueueCounts(threadID)
+	}
 	for _, m := range remoteMembers {
+		if queueCounts != nil {
+			m.QueuedCount = queueCounts[RemoteMemberKey(m.DeviceID, m.BotID)]
+		}
+		if o.remotePresenceState != nil {
+			m.PresenceState = o.remotePresenceState(m.DeviceID)
+		}
 		if o.remotePresence != nil {
 			if online, deviceName, known := o.remotePresence(m.DeviceID); known {
 				v := online

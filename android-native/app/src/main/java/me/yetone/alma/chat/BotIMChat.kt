@@ -237,7 +237,8 @@ object BotIMChat {
             .trim()
 
     /** The pictures and files a bubble carries, in the order sent. */
-    fun files(m: ChatMessage): List<Part> = m.parts.filter { it.kind == PartKind.File }
+    fun files(m: ChatMessage): List<Part> =
+        m.parts.filter { it.kind == PartKind.File }.map { it.withThread(m.threadId) }
 
     /** Who wrote it, for the grouping rules: the two sides of the room, and
      *  one key per bot. In a [room] it is also what the reply was written

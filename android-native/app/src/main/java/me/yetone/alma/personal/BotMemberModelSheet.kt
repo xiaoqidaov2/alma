@@ -49,11 +49,17 @@ fun botMemberCaption(member: BotRoomMember): String =
     listOfNotNull(
         member.deviceName,
         member.modelLabel ?: L10nDeviceDefault,
-        when (member.online) {
-            true -> "在线"
-            false -> "离线"
-            null -> null
+        when (member.presenceState) {
+            "suspect" -> "疑似离线"
+            "online" -> "在线"
+            "offline" -> "离线"
+            else -> when (member.online) {
+                true -> "在线"
+                false -> "离线"
+                null -> null
+            }
         },
+        if (member.queuedCount > 0) "排队中 ${member.queuedCount}" else null,
     ).joinToString(" · ")
 
 // Kept as a plain string so the caption stays a pure function for tests;

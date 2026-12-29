@@ -337,6 +337,12 @@ func (a *App) botRoomBanner(c *ui.Context, p *theme.Palette, ts *threadState) {
 						if m.DeviceName != "" {
 							label += " · " + m.DeviceName
 						}
+						if m.PresenceState == "suspect" {
+							label += " · 疑似离线"
+						}
+						if m.QueuedCount > 0 {
+							label += " · 排队中"
+						}
 						label += botRoomRoleSuffix(room.Mode, m.Role)
 						ui.Text(c, label).FontSize(textXs).LineHeight(lhXs).TextColor(p.Foreground).Unselectable()
 						if runs := a.botRoomRuns(room, &m); runs != "" {
@@ -387,6 +393,7 @@ func (a *App) botRoomBanner(c *ui.Context, p *theme.Palette, ts *threadState) {
 						}()
 					}
 				}
+				a.botRoomAuditToggle(c, p, room)
 				if room.Goal != nil {
 					collapsed := a.bots.goalCollapsed[room.ThreadID]
 					gl := T("bots.room.hideGoal", "Hide Goal")
@@ -450,6 +457,8 @@ func (a *App) botRoomBanner(c *ui.Context, p *theme.Palette, ts *threadState) {
 				}
 			})
 		}
+
+		a.botRoomAuditPanel(c, p, room)
 
 		// Goal Blackboard panel
 		if g := room.Goal; g != nil && !a.bots.goalCollapsed[room.ThreadID] {

@@ -93,6 +93,9 @@ type Part struct {
 	MediaType string `json:"-"`
 	URL       string `json:"-"`
 	Filename  string `json:"-"`
+	// Sha256 is a room attachment's content hash (stage 3.2); a part
+	// may carry it without a URL this device can open.
+	Sha256 string `json:"-"`
 	// streamingOutput: live stdout/stderr tails of a running tool (bash).
 	Stream *StreamOutput `json:"-"`
 
@@ -117,6 +120,7 @@ type partFields struct {
 	MediaType  string          `json:"mediaType"`
 	URL        string          `json:"url"`
 	Filename   string          `json:"filename"`
+	Sha256     string          `json:"sha256"`
 	Stream     *StreamOutput   `json:"streamingOutput"`
 }
 
@@ -128,7 +132,7 @@ func (p *Part) UnmarshalJSON(b []byte) error {
 	*p = Part{
 		Type: f.Type, Text: f.Text, State: f.State,
 		ToolCallID: f.ToolCallID, ToolName: f.ToolName, Input: f.Input, Output: f.Output, ErrorText: f.ErrorText,
-		MediaType: f.MediaType, URL: f.URL, Filename: f.Filename, Stream: f.Stream,
+		MediaType: f.MediaType, URL: f.URL, Filename: f.Filename, Sha256: f.Sha256, Stream: f.Stream,
 	}
 	dropText := f.Type == "text" || f.Type == "reasoning"
 	dup := len(f.Input) + len(f.Output)

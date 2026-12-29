@@ -44,6 +44,10 @@ type botsState struct {
 	thinkingAt        map[string]time.Time
 	goalCollapsed     map[string]bool
 	roomMemberAddOpen string
+	// auditOpen/auditRows: the room audit panel (bots_audit.go).
+	auditOpen string
+	auditRows map[string][]api.RoomAuditRow
+	auditErr  map[string]string
 
 	// imLists and imW are the bot rooms' and bot DMs' IM stream
 	// (bots_im.go): each thread's list, and its width as last laid out.
@@ -74,6 +78,10 @@ func (a *App) botsEnsureMaps() {
 	}
 	if a.bots.goalCollapsed == nil {
 		a.bots.goalCollapsed = map[string]bool{}
+	}
+	if a.bots.auditRows == nil {
+		a.bots.auditRows = map[string][]api.RoomAuditRow{}
+		a.bots.auditErr = map[string]string{}
 	}
 	if a.bots.imLists == nil {
 		a.bots.imLists = map[string]*ui.ListState{}

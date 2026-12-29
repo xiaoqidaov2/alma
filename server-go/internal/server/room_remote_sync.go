@@ -44,6 +44,7 @@ func (svc *roomRemoteService) buildRoomSync(ctx context.Context, roomID string) 
 			Color: m.Color, Role: m.Role, Enabled: m.Enabled,
 			MemberKey: m.MemberKey, DeviceID: m.DeviceID,
 			DeviceName: m.DeviceName, Remote: m.Remote, Online: m.Online, Model: m.Model,
+			PresenceState: m.PresenceState, QueuedCount: m.QueuedCount,
 		})
 	}
 	for _, p := range room.Participants {
@@ -243,7 +244,7 @@ func (svc *roomRemoteService) applyRoomSync(ctx context.Context, sync *roomremot
 			ON CONFLICT(id) DO UPDATE SET message = excluded.message,
 				metadata = excluded.metadata, timestamp = excluded.timestamp`,
 			m.ID, sync.RoomID, nullStr(m.ParentID), nullStr(m.SlotID), m.Depth,
-			m.Message, nullStr(m.Timestamp), m.Metadata, tsOr(m.Timestamp, now), tsOr(m.Timestamp, now)); err != nil {
+			svc.rewriteSyncAttachments(m.Message, sync.RoomID), nullStr(m.Timestamp), m.Metadata, tsOr(m.Timestamp, now), tsOr(m.Timestamp, now)); err != nil {
 			return false, err
 		}
 	}

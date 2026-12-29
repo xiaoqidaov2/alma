@@ -248,7 +248,7 @@ func botIMHasBubble(m *api.Message) bool {
 		switch {
 		case pt.Type == "text" && botIMShowsText(pt.Text) && !botIMMarkerComing(m, pt):
 			return true
-		case pt.Type == "file" && pt.URL != "":
+		case pt.Type == "file" && (pt.URL != "" || pt.Sha256 != ""):
 			return true
 		default:
 			if res := botIMCompletionText(pt); botIMShowsText(res) {
@@ -630,6 +630,13 @@ func (a *App) botIMBubble(c *ui.Context, p *theme.Palette, ts *threadState, r *b
 				seenText.WriteByte('\n')
 				renderWords(i, pt.Text)
 			case pt.Type == "file":
+				if pt.URL == "" && pt.Sha256 != "" {
+					// Hash-only room attachment: this device's own
+					// endpoint serves/pulls the bytes (stage 3.2 UI).
+					cp := *pt
+					cp.URL = "/api/rooms/" + ts.id + "/attachments/" + pt.Sha256
+					pt = &cp
+				}
 				if pt.URL == "" {
 					continue
 				}

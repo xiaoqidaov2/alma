@@ -46,6 +46,26 @@ const (
 	// member device (for its own bot or the host's) must land there.
 	KindRoomModelSet       = "room.model.set"
 	KindRoomModelSetResult = "room.model.set.result"
+	// Member -> host: the turn was accepted into the member's local queue.
+	// The host marks its persisted dispatch acked; the row is deleted only
+	// when the turn result (the final ack) arrives.
+	KindRoomTurnAck = "room.turn.ack"
+	// Heartbeat probe (stage 3.4): host pings a member device, the member
+	// pongs with a strictly increasing sequence and its monotonic clock.
+	KindRoomPing = "room.ping"
+	KindRoomPong = "room.pong"
+	// Attachment hash pull (stage 3.2): ask what the peer already has,
+	// then send only the missing bytes in chunks.
+	KindRoomAttachmentHave       = "room.attachment.have"
+	KindRoomAttachmentHaveResult = "room.attachment.have.result"
+	KindRoomAttachmentChunk      = "room.attachment.chunk"
+	KindRoomAttachmentChunkAck   = "room.attachment.chunk.ack"
+	// Mirror -> host: this device wants to view an attachment it does not
+	// hold yet; the holder answers with the usual chunk stream.
+	KindRoomAttachmentPull = "room.attachment.pull"
+	// Member -> host: one audit event from the member device, so the host
+	// aggregates the whole room's cross-device audit trail.
+	KindRoomAuditEvent = "room.audit.event"
 )
 
 var ErrPeerPayloadTooLarge = errors.New("peer payload too large")
@@ -124,7 +144,9 @@ type TurnRequest struct {
 	Files            []any  `json:"files,omitempty"`
 	FromDeviceID     string `json:"fromDeviceId,omitempty"`
 	FromDeviceName   string `json:"fromDeviceName,omitempty"`
-	LeaseTTLMs       int64  `json:"leaseTtlMs,omitempty"`
+	// Author names who dispatched (owner/router/bot slug) for audit.
+	Author     string `json:"author,omitempty"`
+	LeaseTTLMs int64  `json:"leaseTtlMs,omitempty"`
 	// FoldedCount is set by the target when busy requests were folded into
 	// this single execution.
 	FoldedCount int `json:"foldedCount,omitempty"`
@@ -274,6 +296,10 @@ type SyncMember struct {
 	Remote     bool    `json:"remote,omitempty"`
 	Online     *bool   `json:"online,omitempty"`
 	Model      string  `json:"model,omitempty"`
+	// PresenceState is online | suspect | offline | unknown (heartbeat).
+	PresenceState string `json:"presenceState,omitempty"`
+	// QueuedCount is persisted dispatches waiting for this member.
+	QueuedCount int `json:"queuedCount,omitempty"`
 }
 
 // SyncParticipant is a non-bot seat (owner / router) in a snapshot.
@@ -317,4 +343,118 @@ type UserMessage struct {
 	RoomID   string `json:"roomId"`
 	Text     string `json:"text"`
 	ClientID string `json:"clientId,omitempty"` // member-side message id, for dedupe
+}
+
+// TurnAck tells the host a dispatched turn entered the member's queue.
+type TurnAck struct {
+	V         int    `json:"v"`
+	Kind      string `json:"kind"`
+	RequestID string `json:"requestId"`
+	RoomID    string `json:"roomId,omitempty"`
+}
+
+// Ping is a heartbeat probe. Seq increases strictly per sender; MonoMs is
+// the sender's monotonic clock (ms since its process start), so wall-clock
+// jumps cannot fake freshness.
+type Ping struct {
+	V      int    `json:"v"`
+	Kind   string `json:"kind"`
+	Seq    uint64 `json:"seq"`
+	MonoMs int64  `json:"monoMs"`
+	RoomID string `json:"roomId,omitempty"`
+}
+
+// Pong answers Ping, echoing its Seq and carrying the responder's own
+// monotonic clock plus the stage-3 capabilities it supports, so the host
+// only relies on heartbeat/attachment/audit behavior the peer really has.
+type Pong struct {
+	V      int      `json:"v"`
+	Kind   string   `json:"kind"`
+	Seq    uint64   `json:"seq"`
+	MonoMs int64    `json:"monoMs"`
+	Caps   []string `json:"caps,omitempty"`
+}
+
+// Stage-3 capability names advertised in Pong.Caps.
+const (
+	CapTurnAck        = "turn-ack"
+	CapHeartbeat      = "heartbeat"
+	CapAttachmentHash = "attachment-hash"
+	CapAudit          = "audit"
+)
+
+// AttachmentRef identifies one attachment by content hash.
+type AttachmentRef struct {
+	Sha256    string `json:"sha256"`
+	Size      int64  `json:"size"`
+	MediaType string `json:"mediaType,omitempty"`
+	Filename  string `json:"filename,omitempty"`
+}
+
+// AttachmentHave asks which of these hashes the peer already stores (and
+// how many bytes of a partial transfer it holds, for resume).
+type AttachmentHave struct {
+	V         int             `json:"v"`
+	Kind      string          `json:"kind"`
+	RequestID string          `json:"requestId"`
+	Refs      []AttachmentRef `json:"refs"`
+}
+
+// AttachmentHaveResult answers AttachmentHave.
+type AttachmentHaveResult struct {
+	V         int              `json:"v"`
+	Kind      string           `json:"kind"`
+	RequestID string           `json:"requestId"`
+	Have      map[string]int64 `json:"have"` // sha256 -> bytes held (size = complete)
+}
+
+// AttachmentChunk carries one slice of an attachment's bytes.
+type AttachmentChunk struct {
+	V         int    `json:"v"`
+	Kind      string `json:"kind"`
+	RequestID string `json:"requestId"`
+	Sha256    string `json:"sha256"`
+	Offset    int64  `json:"offset"`
+	Total     int64  `json:"total"`
+	MediaType string `json:"mediaType,omitempty"`
+	Filename  string `json:"filename,omitempty"`
+	DataB64   string `json:"dataB64"`
+}
+
+// AttachmentChunkAck reports the peer's verified state after a chunk:
+// complete only when the full bytes hash to Sha256.
+type AttachmentChunkAck struct {
+	V         int    `json:"v"`
+	Kind      string `json:"kind"`
+	RequestID string `json:"requestId"`
+	Sha256    string `json:"sha256"`
+	HaveBytes int64  `json:"haveBytes"`
+	Complete  bool   `json:"complete"`
+	Error     string `json:"error,omitempty"`
+}
+
+// AttachmentPull asks the holder of Sha256 to stream it to the asker
+// (viewing an attachment on a mirror device that never received the
+// turn). HaveBytes is the asker's partial length, for resume.
+type AttachmentPull struct {
+	V         int    `json:"v"`
+	Kind      string `json:"kind"`
+	RoomID    string `json:"roomId,omitempty"`
+	Sha256    string `json:"sha256"`
+	HaveBytes int64  `json:"haveBytes,omitempty"`
+}
+
+// AuditEvent is one cross-device audit record forwarded to the host. The
+// host stamps DeviceID from the relay-authenticated sender, never from
+// this payload.
+type AuditEvent struct {
+	V      int    `json:"v"`
+	Kind   string `json:"kind"`
+	RoomID string `json:"roomId"`
+	BotID  string `json:"botId,omitempty"`
+	Author string `json:"author,omitempty"`
+	Model  string `json:"model,omitempty"`
+	Event  string `json:"event"`
+	Detail string `json:"detail,omitempty"`
+	At     string `json:"at,omitempty"`
 }

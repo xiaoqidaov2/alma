@@ -342,6 +342,7 @@ fun BotRoomBannerView(app: AppModel, room: BotRoom, modifier: Modifier = Modifie
     val scope = rememberCoroutineScope()
     var expandedGoal by remember { mutableStateOf(false) }
     var showMembers by remember { mutableStateOf(false) }
+    var showAudit by remember { mutableStateOf(false) }
     var modelMember by remember { mutableStateOf<BotRoomMember?>(null) }
     var showGoalEditor by remember { mutableStateOf(false) }
     var showTaskEditor by remember { mutableStateOf(false) }
@@ -475,6 +476,21 @@ fun BotRoomBannerView(app: AppModel, room: BotRoom, modifier: Modifier = Modifie
                 contentAlignment = Alignment.Center,
             ) {
                 Sym("person.2", 13.dp, Theme.Text.primary)
+            }
+
+            Box(
+                Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(Sys.tertiaryFill)
+                    .clickable(enabled = !busy) {
+                        Haptics.selection()
+                        showAudit = true
+                    }
+                    .semantics { contentDescription = L10n.tr("Room audit") },
+                contentAlignment = Alignment.Center,
+            ) {
+                Sym("list.bullet", 13.dp, Theme.Text.primary)
             }
         }
 
@@ -612,6 +628,9 @@ fun BotRoomBannerView(app: AppModel, room: BotRoom, modifier: Modifier = Modifie
     if (showMembers) {
         RoomMembersSheet(app, room) { showMembers = false }
     }
+    if (showAudit) {
+        RoomAuditSheet(app, room) { showAudit = false }
+    }
     modelMember?.let { member ->
         BotMemberModelSheet(app, room, member) { modelMember = null }
     }
@@ -620,6 +639,55 @@ fun BotRoomBannerView(app: AppModel, room: BotRoom, modifier: Modifier = Modifie
     }
     if (showTaskEditor) {
         RoomTaskEditorSheet(app, room) { showTaskEditor = false }
+    }
+}
+
+/** Room audit view (stage 3.3 UI): who dispatched/approved/transferred
+ *  what, on which device, with which model — newest first. */
+@Composable
+private fun RoomAuditSheet(app: AppModel, room: BotRoom, onDismiss: () -> Unit) {
+    var rows by remember { mutableStateOf<List<RoomAuditRow>?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(room.threadId) {
+        try {
+            rows = app.api?.roomAudit(room.threadId) ?: emptyList()
+        } catch (e: Throwable) {
+            error = e.message ?: "Request failed"
+        }
+    }
+    fun line(r: RoomAuditRow): String {
+        val dev = room.members.firstOrNull { it.deviceId == r.deviceId }?.deviceName
+            ?: r.deviceId.take(8)
+        val at = if (r.createdAt.length >= 16) r.createdAt.substring(5, 10) + " " + r.createdAt.substring(11, 16) else r.createdAt
+        return listOfNotNull(
+            at.takeIf { it.isNotEmpty() }, r.event, r.author,
+            r.botId?.let { "@$it" }, dev.takeIf { it.isNotEmpty() }, r.model,
+        ).joinToString(" · ") + (r.detail?.let { " — $it" } ?: "")
+    }
+    IosSheet(onDismiss = onDismiss, background = Theme.Surface.grouped, grabber = false) {
+        Box(Modifier.fillMaxSize()) {
+            Column(
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                    .padding(top = 66.dp, bottom = 24.dp).iosBottomSafeArea(),
+            ) {
+                when {
+                    error != null -> T(error!!, IosFont.footnote, Theme.Text.destructive, Modifier.padding(horizontal = 24.dp, vertical = 6.dp))
+                    rows == null -> T(L10n.tr("Loading audit…"), IosFont.footnote, Sys.secondaryLabel, Modifier.padding(horizontal = 24.dp, vertical = 6.dp))
+                    rows!!.isEmpty() -> T(L10n.tr("No audit records yet"), IosFont.footnote, Sys.secondaryLabel, Modifier.padding(horizontal = 24.dp, vertical = 6.dp))
+                    else -> IosSection(header = L10n.tr("Cross-device audit")) {
+                        rows!!.take(50).forEachIndexed { idx, r ->
+                            IosRow(separator = idx < minOf(rows!!.size, 50) - 1) {
+                                T(line(r), IosFont.caption, Theme.Text.primary, maxLines = 3)
+                            }
+                        }
+                    }
+                }
+            }
+            NavBar(
+                title = { NavTitle(L10n.tr("Room audit")) },
+                trailing = { NavTextButton("Done") { onDismiss() } },
+            )
+        }
     }
 }
 

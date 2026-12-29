@@ -195,14 +195,39 @@ func TestRoomRemoteJoinConnectionOfflineAndSuccess(t *testing.T) {
 func TestRoomRemoteTurnOfflineAndResultWait(t *testing.T) {
 	ctx := context.Background()
 	s, peer := newRemoteTestServer(t)
+	// Offline no longer loses the order: it persists queued on the host
+	// and the wait reports queued instead of a fake failure.
 	peer.offline = true
-	_, err := s.Remote.RunRemoteBotTurn(ctx, "company-device", bots.RemoteTurnRequest{
-		RequestID: "req-offline", RoomID: "room-1", BotID: "dev-1",
+	shortCtx, cancelShort := context.WithTimeout(ctx, 300*time.Millisecond)
+	_, err := s.Remote.RunRemoteBotTurn(shortCtx, "company-device", bots.RemoteTurnRequest{
+		RequestID: "req-offline", RoomID: "room-1", BotID: "dev-1", UserText: "later",
 	})
-	if !errors.Is(err, mobilerelay.ErrPeerOffline) {
-		t.Fatalf("offline turn err = %v", err)
+	cancelShort()
+	if err == nil || !strings.Contains(err.Error(), "queued") {
+		t.Fatalf("offline turn err = %v, want queued", err)
 	}
+	rows, err := s.Remote.store.ListDispatch(ctx, "room-1")
+	if err != nil || len(rows) != 1 || rows[0].State != roomremote.DispatchQueued {
+		t.Fatalf("persisted queue = %+v err=%v", rows, err)
+	}
+	// Peer reconnects: dispatcher resends, result deletes the row.
 	peer.offline = false
+	s.Remote.wakeDispatcher()
+	waitForCondition(t, 3*time.Second, func() bool {
+		for _, f := range peer.sentFrames() {
+			if strings.Contains(f.payload, "req-offline") {
+				return true
+			}
+		}
+		return false
+	})
+	s.Remote.onTurnResult(roomremote.TurnResult{
+		V: roomremote.ProtocolVersion, Kind: roomremote.KindRoomTurnResult,
+		RequestID: "req-offline", OK: true, Text: "done later",
+	})
+	if rows, _ := s.Remote.store.ListDispatch(ctx, "room-1"); len(rows) != 0 {
+		t.Fatalf("queue after result = %+v, want empty", rows)
+	}
 	got := make(chan struct {
 		res bots.RemoteTurnResult
 		err error
@@ -217,11 +242,21 @@ func TestRoomRemoteTurnOfflineAndResultWait(t *testing.T) {
 			err error
 		}{res, err}
 	}()
-	waitForCondition(t, 2*time.Second, func() bool { return len(peer.sentFrames()) >= 1 })
-	frames := peer.sentFrames()
+	waitForCondition(t, 2*time.Second, func() bool {
+		for _, f := range peer.sentFrames() {
+			if strings.Contains(f.payload, "req-ok") {
+				return true
+			}
+		}
+		return false
+	})
 	var req roomremote.TurnRequest
-	if err := roomremote.DecodePeer([]byte(frames[len(frames)-1].payload), &req); err != nil {
-		t.Fatal(err)
+	for _, f := range peer.sentFrames() {
+		if strings.Contains(f.payload, "req-ok") {
+			if err := roomremote.DecodePeer([]byte(f.payload), &req); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	if req.RequestID != "req-ok" || req.BotID != "dev-1" || req.UserText != "do it" || req.FromDeviceID != "host-device" {
 		t.Fatalf("turn request = %+v", req)

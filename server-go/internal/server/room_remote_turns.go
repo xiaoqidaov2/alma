@@ -19,40 +19,7 @@ import (
 // its result. The relay peerack only proves delivery; the actual answer is
 // the room.turn.result payload.
 func (svc *roomRemoteService) RunRemoteBotTurn(ctx context.Context, deviceID string, req bots.RemoteTurnRequest) (bots.RemoteTurnResult, error) {
-	p := svc.peer()
-	if p == nil {
-		return bots.RemoteTurnResult{}, mobilerelay.ErrPeerOffline
-	}
-	wire := roomremote.TurnRequest{
-		V: roomremote.ProtocolVersion, Kind: roomremote.KindRoomTurn, RequestID: req.RequestID,
-		RoomID: req.RoomID, RoomTitle: req.RoomTitle, BotID: req.BotID, BotSlug: req.BotSlug, BotName: req.BotName, Model: req.Model,
-		EphemeralContext: req.EphemeralContext, UserText: req.UserText, Files: req.Files,
-		FromDeviceID: p.DeviceID(), FromDeviceName: p.DeviceLabel(),
-	}
-	wait := make(chan roomremote.TurnResult, 1)
-	svc.pendingMu.Lock()
-	svc.turnWait[req.RequestID] = wait
-	svc.pendingMu.Unlock()
-	defer func() {
-		svc.pendingMu.Lock()
-		delete(svc.turnWait, req.RequestID)
-		svc.pendingMu.Unlock()
-	}()
-	if err := svc.sendPeerPayload(ctx, deviceID, "turn", wire); err != nil {
-		return bots.RemoteTurnResult{}, err
-	}
-	select {
-	case res := <-wait:
-		if !res.OK {
-			if res.Error == "" {
-				res.Error = "remote turn failed"
-			}
-			return bots.RemoteTurnResult{CostUsd: res.CostUsd}, errors.New(res.Error)
-		}
-		return bots.RemoteTurnResult{Text: res.Text, Model: res.Model, CostUsd: res.CostUsd}, nil
-	case <-ctx.Done():
-		return bots.RemoteTurnResult{}, ctx.Err()
-	}
+	return svc.runQueuedRemoteTurn(ctx, deviceID, req)
 }
 
 func (svc *roomRemoteService) handleIncomingTurn(pf mobilerelay.PeerFrame, raw []byte) {
@@ -69,7 +36,7 @@ func (svc *roomRemoteService) handleIncomingTurn(pf mobilerelay.PeerFrame, raw [
 		req.FromDeviceName = pf.Device
 	}
 	to := pf.From
-	_, err := svc.queue.Submit(req, func(res roomremote.TurnResult) {
+	submitResult, err := svc.queue.Submit(req, func(res roomremote.TurnResult) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -78,6 +45,20 @@ func (svc *roomRemoteService) handleIncomingTurn(pf mobilerelay.PeerFrame, raw [
 			}
 		}()
 	})
+	if err == nil {
+		// Turn-ack: the host marks its persisted dispatch delivered.
+		_ = submitResult
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = svc.sendPeerPayload(ctx, to, "turnack", roomremote.TurnAck{
+			V: roomremote.ProtocolVersion, Kind: roomremote.KindRoomTurnAck,
+			RequestID: req.RequestID, RoomID: req.RoomID,
+		})
+		cancel()
+		svc.audit(req.RoomID, pf.From, req.BotID, req.Author, req.Model,
+			"dispatch.accepted", "requestId="+req.RequestID)
+		svc.forwardAudit(req.RoomID, req.BotID, req.Author, req.Model,
+			"dispatch.accepted", "requestId="+req.RequestID, to)
+	}
 	if err != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -107,6 +88,9 @@ func (svc *roomRemoteService) executeLocalTurn(ctx context.Context, req roomremo
 	}
 	if svc.s.Bots.Registry.IsOverBudget(bot) {
 		return res, fmt.Errorf("bot %s reached its daily budget", bot.Name)
+	}
+	if err := svc.materializeAttachments(&req); err != nil {
+		return res, err
 	}
 	lane, err := svc.remoteLaneThread(ctx, req, bot)
 	if err != nil {
@@ -145,6 +129,8 @@ func (svc *roomRemoteService) executeLocalTurn(ctx context.Context, req roomremo
 	}
 	res.OK = true
 	res.Text = text
+	svc.audit(req.RoomID, req.FromDeviceID, req.BotID, req.Author, model,
+		"turn.executed", "requestId="+req.RequestID)
 	res.Model = ranModel
 	if res.Model == "" {
 		res.Model = model
@@ -274,6 +260,7 @@ func (svc *roomRemoteService) handleIncomingJoin(pf mobilerelay.PeerFrame, raw [
 			MemberKey: m.MemberKey, Slug: m.Slug, Name: m.Name,
 		})
 	}
+	svc.audit(conn.RoomThreadID, pf.From, "", deviceName, "", "room.join", "members="+fmt.Sprint(len(members)))
 	reply()
 	go svc.pushRoomSync(context.Background(), conn.RoomThreadID)
 }

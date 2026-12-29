@@ -109,6 +109,7 @@ func (o *Orchestrator) remoteLaneTurn(ctx context.Context, host RoomHost, r *roo
 		UserText:         delta,
 		Files:            files,
 		DeviceID:         bot.DeviceID,
+		Author:           "room:" + bot.Slug,
 	}
 	// Only the manually picked model travels. The room's or this host's
 	// default model names providers on THIS machine; sending it to the
@@ -188,6 +189,8 @@ func remoteFailureNotice(botName, errText string) string {
 		strings.Contains(low, "not found") || strings.Contains(low, "unknown model") ||
 		strings.Contains(low, "does not exist")):
 		return fmt.Sprintf("%s 选的模型在它那台机器上不存在，派单未执行（%s）", botName, first)
+	case strings.Contains(low, "queued"):
+		return fmt.Sprintf("%s 所在设备暂时连不上，派单已排队，设备回来自动补发（%s）", botName, first)
 	case strings.Contains(low, "offline") || strings.Contains(low, "not connected") ||
 		(strings.Contains(low, "peer") && strings.Contains(low, "unreachable")):
 		return fmt.Sprintf("%s 所在设备离线，派单未送达（%s）", botName, first)

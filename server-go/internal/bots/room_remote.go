@@ -25,6 +25,8 @@ type RemoteTurnRequest struct {
 	UserText         string
 	Files            []any
 	DeviceID         string
+	// Author names who dispatched, for the cross-device audit trail.
+	Author string
 	// Model is the manually picked model for this bot, in the target
 	// device's own "provider:model" form. Empty = target decides.
 	Model string
@@ -113,7 +115,32 @@ func authorForBot(bot *BotProfile, model string) BotAuthorMeta {
 // identity. It never counts as the owner: no owner loop reset, no owner
 // directive in prompts. It wakes members the router names, or the room's
 // normal routing when it names none.
+// RouterFile is one attachment on a router dispatch. The bytes live in
+// the host's attachment store (Sha256) and gallery cache (URL); the room
+// line carries the file part so dispatch syncs it to the member device.
+type RouterFile struct {
+	Filename  string
+	MediaType string
+	Sha256    string
+	Size      int64
+	URL       string
+}
+
+// routerFilePoster is the optional host capability to post a room
+// message with file parts. Without it a router attachment would have to
+// ride a user-role message, which displays as the Owner — never do that.
+type routerFilePoster interface {
+	PostRoomMessageFiles(ctx context.Context, threadID, text string, files []RouterFile, personalMeta map[string]any, source string) string
+}
+
 func (o *Orchestrator) OnRouterMessage(ctx context.Context, roomThreadID, text string) (string, error) {
+	return o.OnRouterMessageFiles(ctx, roomThreadID, text, nil)
+}
+
+// OnRouterMessageFiles is OnRouterMessage with attachments. The message
+// keeps the router identity (senderKind=router, never the owner) and
+// the file parts travel with the dispatch like a human's attachments.
+func (o *Orchestrator) OnRouterMessageFiles(ctx context.Context, roomThreadID, text string, files []RouterFile) (string, error) {
 	host := o.getHost()
 	if host == nil {
 		return "", berr(503, "Room orchestrator is not ready")
@@ -126,10 +153,19 @@ func (o *Orchestrator) OnRouterMessage(ctx context.Context, roomThreadID, text s
 		return "", berr(404, "Bot room not found")
 	}
 	clean := strings.TrimSpace(text)
-	if clean == "" {
+	if clean == "" && len(files) == 0 {
 		return "", berr(400, "Message text is required")
 	}
-	msgID := host.PostRoomMessage(ctx, roomThreadID, clean, nil, map[string]any{"senderKind": "router"}, "room-router")
+	var msgID string
+	if len(files) > 0 {
+		fp, ok := host.(routerFilePoster)
+		if !ok {
+			return "", berr(503, "Router attachments are not supported by this host")
+		}
+		msgID = fp.PostRoomMessageFiles(ctx, roomThreadID, clean, files, map[string]any{"senderKind": "router"}, "room-router")
+	} else {
+		msgID = host.PostRoomMessage(ctx, roomThreadID, clean, nil, map[string]any{"senderKind": "router"}, "room-router")
+	}
 	if msgID == "" {
 		return "", errors.New("failed to post router message")
 	}
@@ -178,4 +214,41 @@ func (o *Orchestrator) SetLocalDevice(fn func() (deviceID, deviceName string)) {
 	o.remoteMu.Lock()
 	defer o.remoteMu.Unlock()
 	o.localDevice = fn
+}
+
+// SetRemoteQueueCounts wires persisted-dispatch counts per member key, so
+// the room shows 排队中 instead of pretending an offline dispatch vanished.
+func (o *Orchestrator) SetRemoteQueueCounts(fn func(roomID string) map[string]int) {
+	o.remoteMu.Lock()
+	o.remoteQueueCounts = fn
+	o.remoteMu.Unlock()
+}
+
+// SetRemotePresenceState wires the heartbeat state (online|suspect|
+// offline|unknown) shown beside each remote member.
+func (o *Orchestrator) SetRemotePresenceState(fn func(deviceID string) string) {
+	o.remoteMu.Lock()
+	o.remotePresenceState = fn
+	o.remoteMu.Unlock()
+}
+
+// PostRemoteResult lands a recovered dispatch's answer in the room when
+// the original dispatching lane is gone (host restarted while queued).
+// Identity is the room member itself, same as a normal remote reply.
+func (o *Orchestrator) PostRemoteResult(ctx context.Context, roomID, deviceID, botID, text, model string) bool {
+	host := o.getHost()
+	if host == nil || text == "" {
+		return false
+	}
+	bot := o.roomMemberProfile(ctx, roomID, RemoteMemberKey(deviceID, botID))
+	if bot == nil {
+		return false
+	}
+	author := authorForBot(bot, model)
+	msgID := host.PostRoomMessage(ctx, roomID, text, &author, nil, "bot-room")
+	if msgID == "" {
+		return false
+	}
+	o.emitRoomChanged(ctx, roomID)
+	return true
 }

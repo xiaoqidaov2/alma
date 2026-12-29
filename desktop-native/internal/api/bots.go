@@ -120,11 +120,13 @@ type BotRoomMember struct {
 	Enabled     bool    `json:"enabled"`
 	// Remote members carry their device and composite key; local members
 	// leave MemberKey empty (it falls back to BotID).
-	MemberKey  string `json:"memberKey,omitempty"`
-	DeviceID   string `json:"deviceId,omitempty"`
-	DeviceName string `json:"deviceName,omitempty"`
-	Remote     bool   `json:"remote,omitempty"`
-	Online     *bool  `json:"online,omitempty"`
+	MemberKey     string `json:"memberKey,omitempty"`
+	DeviceID      string `json:"deviceId,omitempty"`
+	DeviceName    string `json:"deviceName,omitempty"`
+	Remote        bool   `json:"remote,omitempty"`
+	Online        *bool  `json:"online,omitempty"`
+	PresenceState string `json:"presenceState,omitempty"`
+	QueuedCount   int    `json:"queuedCount,omitempty"`
 	// Model is the manually picked model for a remote member, in its
 	// own device's "provider:model" form.
 	Model string `json:"model,omitempty"`
@@ -479,6 +481,30 @@ func (c *Client) SetRemoteMemberModel(ctx context.Context, threadID, deviceID, b
 		return nil, err
 	}
 	return &out, nil
+}
+
+// RoomAuditRow is one cross-device audit event (stage 3.3): who did
+// what, on which device, with which bot and model, when.
+type RoomAuditRow struct {
+	ID        int64  `json:"id"`
+	DeviceID  string `json:"deviceId"`
+	BotID     string `json:"botId,omitempty"`
+	Author    string `json:"author,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Event     string `json:"event"`
+	Detail    string `json:"detail,omitempty"`
+	CreatedAt string `json:"createdAt"`
+}
+
+// RoomAudit reads the room's aggregated audit trail, newest first.
+func (c *Client) RoomAudit(ctx context.Context, threadID string) ([]RoomAuditRow, error) {
+	var out struct {
+		Audit []RoomAuditRow `json:"audit"`
+	}
+	if err := c.do(ctx, "GET", "/api/rooms/"+url.PathEscape(threadID)+"/audit", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Audit, nil
 }
 
 // RemoteIdentity is this machine's own relay device identity.

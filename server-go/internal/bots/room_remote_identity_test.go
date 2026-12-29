@@ -160,3 +160,30 @@ func TestOnRouterMessagePostsDistinctKindAndWakesNamedBot(t *testing.T) {
 		t.Fatalf("dev turns = %q", got)
 	}
 }
+
+// A router dispatch with an attachment stays a router line (never the
+// owner/human) and carries the file part for the member dispatch.
+func TestOnRouterMessageFilesKeepsRouterKind(t *testing.T) {
+	g := soloFixture(t)
+	g.set(func(h *fakeHost) {
+		h.turnFn = func(StartBotTurnOpts, <-chan struct{}) (string, string) { return "(no output)", "" }
+	})
+	id, err := g.orch.OnRouterMessageFiles(g.ctx, g.room.ThreadID, "@developer 看附件",
+		[]RouterFile{{Filename: "t.txt", MediaType: "text/plain", Sha256: "abc", Size: 3, URL: "http://127.0.0.1/api/gallery/cache/attachment-abc.txt"}})
+	if err != nil {
+		t.Fatalf("OnRouterMessageFiles: %v", err)
+	}
+	log := g.host.RoomLog(g.ctx, g.room.ThreadID, 20)
+	for _, l := range log {
+		if l.ID == id {
+			if l.Kind != "router" || len(l.FileParts) != 1 {
+				t.Fatalf("router attachment line = %+v", l)
+			}
+			if lastHumanIndex(log) != -1 {
+				t.Fatalf("router attachment counted as human: %+v", log)
+			}
+			return
+		}
+	}
+	t.Fatalf("router attachment line missing: %+v", log)
+}

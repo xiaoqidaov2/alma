@@ -1106,20 +1106,60 @@ func (h *serverBotHost) StartBotTurn(ctx context.Context, opts bots.StartBotTurn
 }
 
 func (h *serverBotHost) PostRoomMessage(ctx context.Context, threadID, text string, botAuthor *bots.BotAuthorMeta, personalMeta map[string]any, source string) string {
+	return h.postRoomMessage(ctx, threadID, text, nil, botAuthor, personalMeta, source)
+}
+
+// PostRoomMessageFiles posts a room message with file parts under the
+// caller's identity (router dispatches): role stays assistant and the
+// source/senderKind stamps decide display, so an attachment from the
+// router never renders as the Owner.
+func (h *serverBotHost) PostRoomMessageFiles(ctx context.Context, threadID, text string, files []bots.RouterFile, personalMeta map[string]any, source string) string {
+	return h.postRoomMessage(ctx, threadID, text, files, nil, personalMeta, source)
+}
+
+func (h *serverBotHost) postRoomMessage(ctx context.Context, threadID, text string, files []bots.RouterFile, botAuthor *bots.BotAuthorMeta, personalMeta map[string]any, source string) string {
 	h.s.openDB()
 	db := h.s.DB()
-	if db == nil || strings.TrimSpace(text) == "" {
+	if db == nil || (strings.TrimSpace(text) == "" && len(files) == 0) {
 		return ""
 	}
 	uiID := dbrow.NewID()
 	rowID := threadID + "--" + uiID
-	part := jsonx.NewObject()
-	part.Set("type", "text")
-	part.Set("text", text)
+	var parts []any
+	if strings.TrimSpace(text) != "" {
+		part := jsonx.NewObject()
+		part.Set("type", "text")
+		part.Set("text", text)
+		parts = append(parts, part)
+	}
+	var attachMeta []any
+	for _, f := range files {
+		part := jsonx.NewObject()
+		part.Set("type", "file")
+		part.Set("filename", f.Filename)
+		if f.MediaType != "" {
+			part.Set("mediaType", f.MediaType)
+		}
+		if f.URL != "" {
+			part.Set("url", f.URL)
+		}
+		if f.Sha256 != "" {
+			part.Set("sha256", f.Sha256)
+		}
+		parts = append(parts, part)
+		am := jsonx.NewObject()
+		am.Set("filename", f.Filename)
+		am.Set("mediaType", f.MediaType)
+		am.Set("size", f.Size)
+		if f.Sha256 != "" {
+			am.Set("sha256", f.Sha256)
+		}
+		attachMeta = append(attachMeta, am)
+	}
 	msg := jsonx.NewObject()
 	msg.Set("id", uiID)
 	msg.Set("role", "assistant")
-	msg.Set("parts", []any{part})
+	msg.Set("parts", parts)
 
 	md := jsonx.NewObject()
 	if source != "" {
@@ -1151,6 +1191,9 @@ func (h *serverBotHost) PostRoomMessage(ctx context.Context, threadID, text stri
 		}
 		stampBotRan(ctx, db, ba, botAuthor.Model)
 		md.Set("botAuthor", ba)
+	}
+	if len(attachMeta) > 0 {
+		md.Set("attachments", attachMeta)
 	}
 	if len(personalMeta) > 0 {
 		if raw, err := json.Marshal(personalMeta); err == nil {

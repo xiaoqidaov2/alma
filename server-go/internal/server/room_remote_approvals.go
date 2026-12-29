@@ -230,6 +230,8 @@ func (svc *roomRemoteService) handleIncomingApproval(pf mobilerelay.PeerFrame, r
 		log.Printf("[room-remote] approval %s from %s rejected: not a remote member of %s", in.RequestID, pf.From, in.RoomID)
 		return
 	}
+	svc.audit(in.RoomID, pf.From, in.BotID, in.BotName, "", "approval.request",
+		"requestId="+in.RequestID)
 	v, err := jsonx.Parse(in.Request)
 	if err != nil {
 		return
@@ -342,5 +344,7 @@ func (svc *roomRemoteService) handleIncomingApprovalResult(pf mobilerelay.PeerFr
 	if res.DenyReason != nil {
 		resp.Set("reason", *res.DenyReason)
 	}
+	svc.audit(res.RoomID, pf.From, "", "owner", "", "approval.result",
+		"requestId="+res.RequestID+" action="+action)
 	svc.s.Approvals.Respond(res.RequestID, resp)
 }

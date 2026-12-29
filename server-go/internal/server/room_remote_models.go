@@ -205,6 +205,7 @@ func (svc *roomRemoteService) handleIncomingModels(pf mobilerelay.PeerFrame, raw
 // bot profile; remote member -> the roster row dispatch carries), a
 // mirrored room forwards it to the host and waits for the answer.
 func (svc *roomRemoteService) setMemberModel(ctx context.Context, roomID, deviceID, botID, model string) (*bots.BotRoomSummary, error) {
+	defer svc.audit(roomID, deviceID, botID, "owner", model, "model.set", "model="+model)
 	room, err := svc.s.Bots.GetRoom(ctx, roomID)
 	if err != nil || room == nil {
 		return nil, fmt.Errorf("Bot room not found")

@@ -282,6 +282,10 @@ data class BotRoomMember(
      *  provider:model form; null = the device default. Never another
      *  machine's model, and never the room's or this phone's. */
     val model: String? = null,
+    /** online | suspect | offline | unknown (heartbeat); suspect = 疑似离线. */
+    val presenceState: String? = null,
+    /** Persisted host dispatches waiting for this member. */
+    val queuedCount: Int = 0,
 ) {
     val badgeText: String
         get() = avatar?.takeIf { it.isNotEmpty() } ?: name.take(1).uppercase().ifEmpty { "B" }
@@ -315,6 +319,8 @@ data class BotRoomMember(
                 deviceId = j["deviceId"]?.string?.takeIf { it.isNotEmpty() },
                 memberKey = j["memberKey"]?.string?.takeIf { it.isNotEmpty() },
                 model = j["model"]?.string?.takeIf { it.isNotEmpty() },
+                presenceState = j["presenceState"]?.string?.takeIf { it.isNotEmpty() },
+                queuedCount = j["queuedCount"]?.int ?: 0,
             )
         }
     }
@@ -679,6 +685,40 @@ suspend fun AlmaApi.setRoomMemberModel(threadId: String, member: BotRoomMember, 
         JsonValue.of("model" to model),
     )).json
     return j?.let { BotRoom.from(it) } ?: throw ApiError(500, "Bad room payload")
+}
+
+/** One cross-device audit event (stage 3.3). */
+data class RoomAuditRow(
+    val id: Long,
+    val deviceId: String,
+    val botId: String?,
+    val author: String?,
+    val model: String?,
+    val event: String,
+    val detail: String?,
+    val createdAt: String,
+) {
+    companion object {
+        fun from(j: JsonValue): RoomAuditRow? {
+            val event = j["event"]?.string?.takeIf { it.isNotEmpty() } ?: return null
+            return RoomAuditRow(
+                id = j["id"]?.long ?: 0,
+                deviceId = j["deviceId"]?.string ?: "",
+                botId = j["botId"]?.string?.takeIf { it.isNotEmpty() },
+                author = j["author"]?.string?.takeIf { it.isNotEmpty() },
+                model = j["model"]?.string?.takeIf { it.isNotEmpty() },
+                event = event,
+                detail = j["detail"]?.string?.takeIf { it.isNotEmpty() },
+                createdAt = j["createdAt"]?.string ?: "",
+            )
+        }
+    }
+}
+
+/** The room's aggregated audit trail, newest first. */
+suspend fun AlmaApi.roomAudit(threadId: String): List<RoomAuditRow> {
+    val j = check(backend.get("/api/rooms/${encodeSeg(threadId)}/audit")).json
+    return j?.get("audit")?.array.orEmpty().mapNotNull { RoomAuditRow.from(it) }
 }
 
 suspend fun AlmaApi.pauseRoom(threadId: String): BotRoom {

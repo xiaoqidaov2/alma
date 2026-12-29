@@ -585,6 +585,23 @@ func (f *fakeHost) NotifyRoomReply(_ context.Context, _, messageID string) {
 	f.mu.Unlock()
 }
 
+func (f *fakeHost) PostRoomMessageFiles(ctx context.Context, threadID, text string, files []RouterFile, meta map[string]any, source string) string {
+	id := f.PostRoomMessage(ctx, threadID, text, nil, meta, source)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.log {
+		if f.log[i].ID == id {
+			for _, file := range files {
+				f.log[i].FileParts = append(f.log[i].FileParts, map[string]any{
+					"type": "file", "filename": file.Filename, "mediaType": file.MediaType,
+					"sha256": file.Sha256, "url": file.URL,
+				})
+			}
+		}
+	}
+	return id
+}
+
 func (f *fakeHost) PostRoomMessage(_ context.Context, threadID, text string, author *BotAuthorMeta, _ map[string]any, source string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
