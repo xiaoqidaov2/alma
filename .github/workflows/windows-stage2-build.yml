@@ -1,0 +1,75 @@
+name: Windows stage2 build
+
+# Fork-only packaging for the stage2 remote-room branch: builds the native
+# Windows desktop app (desktop-native + bundled server-go) on a Windows
+# runner and uploads the installer/zip as a workflow artifact.
+# The update feed points at an invalid host on purpose so an installed
+# fork build is never overwritten by the official update channel.
+
+on:
+  push:
+    branches: [xiaoqidao/alma-stage2-remote-room]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-stage2-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Package Alma for Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop-native/go.mod
+          cache-dependency-path: |
+            desktop-native/go.sum
+            server-go/go.sum
+
+      - name: Install dependencies
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          node scripts/patch-ai-clone.mjs
+          node scripts/fix-node-pty.mjs
+          npm rebuild better-sqlite3
+
+      - name: Package Windows desktop app (stage2)
+        shell: pwsh
+        working-directory: desktop-native
+        run: |
+          go run ./cmd/almapack `
+            -target windows/amd64 `
+            -version 0.4.3160 `
+            -channel stage2 `
+            -feed-url https://example.invalid/alma-stage2/ `
+            -self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem build/package/release | Format-Table Name, Length
+          Get-FileHash build/package/release/*.exe, build/package/release/*.zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } |
+            Tee-Object -FilePath build/package/release/SHA256SUMS.txt
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: alma-stage2-windows-x64
+          path: |
+            desktop-native/build/package/release/*.exe
+            desktop-native/build/package/release/*.zip
+            desktop-native/build/package/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
