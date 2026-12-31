@@ -159,7 +159,7 @@ func (r *Runner) runRetry(p *nodebridge.TurnPrepareResponse, st nodebridge.TurnR
 		// T-558: a stalled stream gets one retry (2 attempts total), not the
 		// whole 6-attempt budget — a dead tunnel must not keep a thread
 		// generating for minutes per model tier.
-		if fr.IsTimeout && st.Attempt >= timeoutRetryMaxAttempts {
+		if fr.IsTimeout && st.Attempt >= timeoutRetryMaxAttempts && !wrote {
 			canRetry = false
 		}
 		log.Printf("[RETRY] %s, retry attempt %d/%d (%d failure(s) this turn)%s",

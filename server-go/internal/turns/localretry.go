@@ -201,7 +201,7 @@ func (t *turn) localShell(ctx context.Context, storageID string, e *nodebridge.T
 		return true
 	default:
 		canRetry := budgetFail(&st)
-		if e != nil && e.Message == "STREAM_INACTIVITY_TIMEOUT" && st.Attempt >= timeoutRetryMaxAttempts {
+		if e != nil && e.Message == "STREAM_INACTIVITY_TIMEOUT" && st.Attempt >= timeoutRetryMaxAttempts && !t.wroteStep.Load() {
 			canRetry = false
 		}
 		progressed := t.wroteStep.Load()
