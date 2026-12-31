@@ -36,12 +36,13 @@ type retrier interface {
 // The shell's constants (server.ts MAX_EMPTY_STREAM_RETRIES and its 500 ms
 // pause; generationRetryBudget.ts).
 const (
-	maxEmptyStreamRetries = 3
-	retryMax              = 6  // GENERATION_RETRY_MAX: failures in a row
-	retryTotalMax         = 24 // GENERATION_RETRY_TOTAL_MAX: failures in one turn
-	retryBaseDelayMs      = 1000.0
-	retryMaxDelayMs       = 30000.0
-	retryAfterCapMs       = 60000.0
+	maxEmptyStreamRetries   = 3
+	retryMax                = 6  // GENERATION_RETRY_MAX: failures in a row
+	retryTotalMax           = 24 // GENERATION_RETRY_TOTAL_MAX: failures in one turn
+	timeoutRetryMaxAttempts = 2  // T-558: attempts for a stream inactivity timeout (1 retry)
+	retryBaseDelayMs        = 1000.0
+	retryMaxDelayMs         = 30000.0
+	retryAfterCapMs         = 60000.0
 )
 
 // emptyRetryDelay is the shell's pause before an empty stream's retry (a
@@ -155,6 +156,12 @@ func (r *Runner) runRetry(p *nodebridge.TurnPrepareResponse, st nodebridge.TurnR
 		attempt, maxAttempts = st.Empty+1, maxEmptyStreamRetries
 	case nodebridge.RetryRetryable:
 		canRetry := budgetFail(&st)
+		// T-558: a stalled stream gets one retry (2 attempts total), not the
+		// whole 6-attempt budget — a dead tunnel must not keep a thread
+		// generating for minutes per model tier.
+		if fr.IsTimeout && st.Attempt >= timeoutRetryMaxAttempts && !wrote {
+			canRetry = false
+		}
 		log.Printf("[RETRY] %s, retry attempt %d/%d (%d failure(s) this turn)%s",
 			fr.ErrorType, st.Attempt, retryMax, st.Failures, retryDiagSuffix(gerr, wrote, false, false))
 		if !canRetry {

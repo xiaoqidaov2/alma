@@ -1401,10 +1401,17 @@ func (t *turn) run() {
 	// Lifecycle endgame F3 (endstate.go): Go deletes the generation.
 	req.GenDeleteByGo = ((outcome != nil && outcome.EndStateByGo) || req.ErrorEndByGo) && t.genDeleteByGo()
 	// Only an error path reads turn.lastSentModelMessages
-	// (thinkingBindingRejectionError).
+	// (thinkingBindingRejectionError). T-558: never ship a huge context
+	// (inline attachments) back over the WS bridge — Node's ws receiver
+	// rejects frames above its 100 MiB payload limit and the turn's finish is
+	// lost with it. A stripped diagnostic is enough for the binding check.
 	if (terr != nil || req.CapturedError != nil) && lastSent != nil {
 		if b, err := json.Marshal(lastSent); err == nil {
-			req.LastSentModelMessages = b
+			if len(b) > maxBridgeLastSentBytes {
+				log.Printf("[turns] go turn %s: lastSentModelMessages is %d bytes (> %d); omitted from the finish frame", p.TurnID, len(b), maxBridgeLastSentBytes)
+			} else {
+				req.LastSentModelMessages = b
+			}
 		}
 	}
 	if terr != nil && terr.Name == "StreamInactivityTimeoutError" {
@@ -1441,6 +1448,7 @@ func (t *turn) run() {
 	switch {
 	case err != nil:
 		log.Printf("[turns] go turn %s: finish failed: %v", p.TurnID, err)
+		t.finishFailedFallback(terr)
 	case resp.Adopted:
 		log.Printf("[turns] go turn %s finished: Node's retry shell adopted it", p.TurnID)
 		if req.RetryByGo {
@@ -2191,8 +2199,19 @@ func (t *turn) stream() (*nodebridge.TurnOutcome, *nodebridge.TurnError) {
 		} else {
 			t.waitStopGate()
 		}
-		if aborted && latest != nil && iterations > 0 {
-			if body, err := json.Marshal(latest); err == nil {
+		if aborted {
+			// T-558: a turn stopped before any output still leaves a visible
+			// cancelled assistant row ("已取消状态"), not just a cleared
+			// is_generating and an empty thread.
+			snap := latest
+			if snap == nil || iterations == 0 {
+				snap = &ai.UIMessage{
+					ID:    t.uiMessageID,
+					Role:  "assistant",
+					Parts: []ai.UIMessagePart{{Type: "text", Text: "Generation stopped"}},
+				}
+			}
+			if body, err := json.Marshal(snap); err == nil {
 				t.r.fence()
 				if _, err := t.row(nodebridge.RowStopped, body, false); err != nil {
 					log.Printf("[turns] turn %s: stopped row: %v", p.TurnID, err)

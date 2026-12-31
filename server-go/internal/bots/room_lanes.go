@@ -1657,6 +1657,14 @@ func (o *Orchestrator) laneFailed(ctx context.Context, host RoomHost, r *roomRun
 	o.mu.Lock()
 	r.seen = prevSeen
 	notice := false
+	// errNotice throttles the visible "turn failed" room message (the
+	// operator notice above has its own noticeAt; this one is for any
+	// terminal failure such as a timeout or an oversized request).
+	st := o.roomStateLocked(room.ThreadID)
+	errNotice := time.Since(st.errAt) > 30*time.Second
+	if errNotice {
+		st.errAt = time.Now()
+	}
 	tries, stuck := 0, ""
 	switch class {
 	case "unsent":
@@ -1705,6 +1713,14 @@ func (o *Orchestrator) laneFailed(ctx context.Context, host RoomHost, r *roomRun
 		}
 	default:
 		stdlog.Printf("[Room] %s in %s: turn failed: %s", bot.Slug, room.ThreadID, firstLine(msg))
+		// T-558: a model timeout / oversized request must be visible in the
+		// room, not only in the log. Throttle per bot so a retry storm cannot
+		// flood the room.
+		if errNotice {
+			host.PostRoomMessage(context.WithoutCancel(ctx), room.ThreadID,
+				fmt.Sprintf("%s 回复失败：%s", bot.Name, firstLine(msg)),
+				nil, map[string]any{"type": "message", "status": "error", "title": bot.Name, "botId": bot.ID}, "room-system")
+		}
 	}
 }
 
@@ -2432,18 +2448,31 @@ var errRoomNotReady = errors.New("room orchestrator is not ready")
 
 // StopRoom stops every member of a room that is thinking (the owner pressed
 // Stop); the room stays open and the next message wakes them again.
+// T-558: also ask each member's lane turn to stop directly (host.StopGeneration
+// → threads.Service.Stop), so a lane that is not currently parked in laneEnd
+// (still preparing, awaiting a slot, or whose goroutine was already canceled)
+// cannot keep its server turn generating after the room went idle.
 func (o *Orchestrator) StopRoom(roomThreadID string) int {
 	n := o.cancelRoomLanes(roomThreadID)
 	o.mu.Lock()
+	var lanes []string
 	if st := o.rooms[roomThreadID]; st != nil {
 		for _, r := range st.runners {
 			if r.retry != nil { // a wake put off is stopped too
 				r.retry.Stop()
 				r.retry = nil
 			}
+			if r.lane != "" {
+				lanes = append(lanes, r.lane)
+			}
 		}
 	}
 	o.mu.Unlock()
+	if host := o.getHost(); host != nil {
+		for _, lane := range lanes {
+			host.StopGeneration(lane)
+		}
+	}
 	o.syncRoomGenerating(roomThreadID)
 	if n > 0 {
 		o.emitRoomChanged(context.Background(), roomThreadID)

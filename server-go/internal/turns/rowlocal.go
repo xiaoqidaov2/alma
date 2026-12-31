@@ -217,7 +217,29 @@ func (t *turn) stoppedRowGo(body []byte) bool {
 	}
 	row := rows.StopTurnAssistant(ctx, rowID, stored)
 	if row == nil {
-		return false
+		// T-558: the turn was stopped before its first snapshot was written,
+		// so there is no row to settle yet. Insert a stopped assistant row in
+		// Go so the cancellation is visible ("已取消状态"), then mark it stopped.
+		t.mu.Lock()
+		opts := append([]byte(nil), t.insertOpts...)
+		t.mu.Unlock()
+		if len(opts) == 0 {
+			return false
+		}
+		inserted, written := rows.InsertTurnAssistant(ctx, t.p.ThreadID, rowID, stored, opts, nil)
+		if !written {
+			return false
+		}
+		if inserted != nil {
+			if err := t.r.Threads.Broadcast(ctx, "message_added", inserted, nil); err != nil {
+				log.Printf("[turn-row] turn %s: message_added of %s: %v", t.p.TurnID, rowID, err)
+			}
+		}
+		row = rows.StopTurnAssistant(ctx, rowID, stored)
+		if row == nil {
+			log.Printf("[turn-row] thread %s: stopped row %s inserted in Go (metadata update deferred)", t.p.ThreadID, rowID)
+			return true
+		}
 	}
 	if err := t.r.Threads.Broadcast(ctx, "message_updated", row, nil); err != nil {
 		log.Printf("[turn-row] turn %s: message_updated of %s: %v — Node's op sends it", t.p.TurnID, rowID, err)
