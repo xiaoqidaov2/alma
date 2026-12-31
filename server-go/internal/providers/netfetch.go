@@ -289,14 +289,24 @@ var transports struct {
 	m map[transportKey]*http.Transport
 }
 
+// llmConnectTimeoutMs / llmTLSHandshakeTimeoutMs bound the connect phase of a
+// model request (T-558): a black-holed tunnel must fail in seconds, not sit in
+// the kernel SYN/keepalive path until the header timer notices.
+const (
+	llmConnectTimeoutMs      = 10 * time.Second
+	llmTLSHandshakeTimeoutMs = 15 * time.Second
+)
+
 func baseTransport() *http.Transport {
 	return &http.Transport{
-		Proxy:               nil,
-		ForceAttemptHTTP2:   false,
-		TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{}, // HTTP/1.1, like undici
-		MaxIdleConnsPerHost: 8,
-		IdleConnTimeout:     4 * time.Second, // undici's keepAliveTimeout default
-		DisableCompression:  true,
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{}, // HTTP/1.1, like undici
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       4 * time.Second, // undici's keepAliveTimeout default
+		DisableCompression:    true,
+		TLSHandshakeTimeout:   llmTLSHandshakeTimeoutMs,
+		ExpectContinueTimeout: 1 * time.Second,
 	}
 }
 
@@ -357,10 +367,10 @@ func newTransport(key transportKey) *http.Transport {
 		pool = customCAPool(key.ca)
 		t.TLSClientConfig = &tls.Config{RootCAs: pool}
 	}
-	dialer := &net.Dialer{Timeout: 0, KeepAlive: 60 * time.Second}
+	dialer := &net.Dialer{Timeout: llmConnectTimeoutMs, KeepAlive: 60 * time.Second}
 	toProxy := dialer // the proxy itself may be anywhere
 	if key.web {
-		dialer = &net.Dialer{Timeout: 0, KeepAlive: 60 * time.Second, ControlContext: webDialControl}
+		dialer = &net.Dialer{Timeout: llmConnectTimeoutMs, KeepAlive: 60 * time.Second, ControlContext: webDialControl}
 	}
 	switch {
 	case key.proxy.Enabled:

@@ -389,20 +389,13 @@ func (s *Service) serveStop(st *clientState, threadID, turnID string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), controlTimeout)
 	defer cancel()
 	pendingSteers := s.ctl.Gen.Steers(threadID)
-	res, err := s.closeTurn(ctx, threadID, nodebridge.TurnToolContextCloseRequest{TurnID: turnID, Reason: "stop"})
-	if err != nil || !res.Stopped {
-		release()
-		if err != nil {
-			log.Printf("[genctl] thread %s: stop of go turn %s: %v — Node serves it", threadID, turnID, err)
-		}
-		return false
-	}
-	// Node aborted the turn's controller (and told the runner, turn_aborted);
-	// stop the stream here too, without waiting for that frame.
+	// T-558: abort the Go turn first. t.cancel() cancels the model request's
+	// context inside this process — which closes the upstream connection,
+	// a stalled upload included — and does not depend on Node's bridge
+	// answering. Node's half (its controller, processes, row settle) is
+	// best-effort below; a stop that cannot reach Node must still end the
+	// turn and clear is_generating instead of leaving a zombie generation.
 	s.ctl.Runner.Abort(turnID)
-	st.qmu.Lock()
-	st.holds = append(st.holds, release)
-	st.qmu.Unlock()
 
 	// stopGeneration: isGenerating false, then the two broadcasts.
 	if db := s.ctl.DB; db != nil && db() != nil {
@@ -428,8 +421,26 @@ func (s *Service) serveStop(st *clientState, threadID, turnID string) bool {
 	if len(pendingSteers) > 0 && s.MarkSteeringState != nil {
 		s.MarkSteeringState(ctx, threadID, pendingSteers, "dropped")
 	}
+
+	// Node's half: abort its controller (and tell its runner), kill foreground
+	// processes, then settle rows. Keep the stop gate closed until it has had
+	// its turn so the runner's late stopped row lands after these broadcasts.
+	// When Node is gone this fails fast and the gate is released anyway.
+	res, err := s.closeTurn(ctx, threadID, nodebridge.TurnToolContextCloseRequest{TurnID: turnID, Reason: "stop"})
+	if err != nil {
+		log.Printf("[genctl] thread %s: stop of go turn %s: Node's half failed: %v", threadID, turnID, err)
+	} else if !res.Stopped {
+		log.Printf("[genctl] thread %s: stop of go turn %s: Node did not hold the generation (already stopped)", threadID, turnID)
+	}
 	if _, err := s.closeTurn(ctx, threadID, nodebridge.TurnToolContextCloseRequest{TurnID: turnID, Reason: "stop", Settle: true}); err != nil {
 		log.Printf("[genctl] thread %s: settle of go turn %s: %v", threadID, turnID, err)
+	}
+	if st != nil {
+		st.qmu.Lock()
+		st.holds = append(st.holds, release)
+		st.qmu.Unlock()
+	} else {
+		release()
 	}
 	log.Printf("[genctl] thread %s: stop of go turn %s served in Go", threadID, turnID)
 	return true

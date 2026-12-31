@@ -1279,6 +1279,13 @@ const STREAM_INACTIVITY_TIMEOUT_MS = 60_000; // 60 seconds with no LLM streaming
 // per-tool timeouts are the primary bound (Claude Code resilience model).
 const TOOL_EXECUTION_TIMEOUT_MS = DEFAULT_TOOL_EXECUTION_TIMEOUT_MS; // 10 minutes
 const MAX_GENERATION_TIME_MS = 4 * 60 * 60 * 1000; // 4 hours max generation time (watchdog for runaway generations)
+// T-558: one model request's inline attachment budget. Big files (a 126 MB
+// zip, a stack of screenshots) used to be base64-inlined into every request
+// and into the Node→Go bridge frame, wedging the tunnel and exceeding the WS
+// payload limit. Files stay in the thread/attachment store; what does not fit
+// is replaced in the model context by an explicit note (never silently lost).
+const MODEL_INLINE_PART_MAX_BYTES = 2 * 1024 * 1024;
+const MODEL_INLINE_TOTAL_MAX_BYTES = 8 * 1024 * 1024;
 
 // Background-task → turn-resume tuning (see services/backgroundTaskResume.ts).
 const BG_RESUME_DEBOUNCE_MS = 1500; // batch near-simultaneous completions
@@ -14753,6 +14760,38 @@ Write it in the same language as the user's message (or the agent's reply if the
 
         const isDocx = (mt?: string) => mt === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
+        // T-558: per-request inline budget (MODEL_INLINE_*). A file over the
+        // per-part cap or over what is left of the request budget is not read
+        // or inlined; the model gets an explicit placeholder instead.
+        let inlineBytes = 0;
+        const dataUrlBytes = (s: string): number => {
+            const comma = s.indexOf(',');
+            return comma >= 0 ? Math.max(0, Math.floor((s.length - comma - 1) * 0.75)) : s.length;
+        };
+        const localCacheBytes = (url: string): number | undefined => {
+            if (!url.includes('/api/gallery/cache/')) return undefined;
+            const cacheName = url.split('/api/gallery/cache/')[1]?.split(/[?#]/)[0];
+            if (!cacheName) return undefined;
+            try {
+                const cachePath = path.join(this.galleryCacheDir, decodeURIComponent(cacheName));
+                return fs.existsSync(cachePath) ? fs.statSync(cachePath).size : undefined;
+            } catch {
+                return undefined;
+            }
+        };
+        const inlineBudgetLeft = () => Math.max(0, MODEL_INLINE_TOTAL_MAX_BYTES - inlineBytes);
+        const inlineAllowed = (bytes: number, max = MODEL_INLINE_PART_MAX_BYTES) => bytes <= max && bytes <= inlineBudgetLeft();
+        const takeInline = (bytes: number) => {
+            inlineBytes += Math.max(0, bytes);
+        };
+        const omittedInlineNote = (filename: string | undefined, mediaType: string | undefined, bytes: number, why: string): TextPart => {
+            const size = bytes >= 1_048_576 ? `${(bytes / 1_048_576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+            return {
+                type: 'text',
+                text: `[Attachment${filename ? ` "${filename}"` : ''} (${mediaType || 'unknown type'}, ${size}) omitted from this model request: ${why} The file is still in the conversation and attachment store; ask the user for a smaller copy or a link, or read it with a tool.]`,
+            } as TextPart;
+        };
+
         // AI SDK 7 changed a ModelMessage file part's `data` from a plain
         // string / URL into a tagged union: `{ type: 'url', url }` |
         // `{ type: 'data', data }` | `{ type: 'reference', ... }` |
@@ -14801,7 +14840,14 @@ Write it in the same language as the user's message (or the agent's reply if the
                 for (const part of mm.content) {
                     if (part.type === 'file' || part.type === 'reasoning-file') {
                         const fileUrl = normalizeFilePartData(part.data, part.mediaType);
+                        const partFilename = (part as { filename?: string }).filename;
                         if (fileUrl && !fileUrl.startsWith('data:')) {
+                            const cached = localCacheBytes(fileUrl);
+                            if (cached !== undefined && !inlineAllowed(cached)) {
+                                console.log(`[processFilePartsToText] Omitted oversized assistant attachment ${partFilename || fileUrl} (${cached} bytes)`);
+                                content.push(omittedInlineNote(partFilename, part.mediaType, cached, `it is over the ${Math.round(MODEL_INLINE_PART_MAX_BYTES / 1_048_576)} MB per-attachment / ${Math.round(MODEL_INLINE_TOTAL_MAX_BYTES / 1_048_576)} MB per-request inline limit.`));
+                                continue;
+                            }
                             const inlined = await this.inlineLocalFileUrl(fileUrl, part.mediaType);
                             if (inlined) {
                                 // A model turn takes pictures only: a video the
@@ -14809,7 +14855,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                                 // base64 in every request (postmortem 604).
                                 const sent = part.mediaType && !part.mediaType.startsWith('image/') ? decodeDataUrl(inlined)?.data : undefined;
                                 if (sent?.length) {
-                                    const filename = (part as { filename?: string }).filename;
+                                    const filename = partFilename;
                                     let saved: string | undefined;
                                     try {
                                         saved = await materializeAttachment(this.attachmentsDir, sent, filename, part.mediaType);
@@ -14819,6 +14865,12 @@ Write it in the same language as the user's message (or the agent's reply if the
                                     content.push({ type: 'text', text: sentFileNote(filename, part.mediaType, sent.length, saved) });
                                     continue;
                                 }
+                                const bytes = dataUrlBytes(inlined);
+                                if (!inlineAllowed(bytes)) {
+                                    content.push(omittedInlineNote(partFilename, part.mediaType, bytes, `it is over the ${Math.round(MODEL_INLINE_PART_MAX_BYTES / 1_048_576)} MB per-attachment / ${Math.round(MODEL_INLINE_TOTAL_MAX_BYTES / 1_048_576)} MB per-request inline limit.`));
+                                    continue;
+                                }
+                                takeInline(bytes);
                                 const semi = inlined.indexOf(';');
                                 const inlinedType = semi > 5 ? inlined.slice(5, semi) : part.mediaType;
                                 content.push({ ...part, mediaType: inlinedType, data: inlined } as typeof part);
@@ -14861,6 +14913,10 @@ Write it in the same language as the user's message (or the agent's reply if the
                 // Byte-only clients (iOS, relay, chat bridges) had no path.
                 const saveForTools = async (mediaType: string, data: string | undefined): Promise<TextPart | undefined> => {
                     if (!data || opts?.noPaths) return undefined;
+                    // T-558: never materialize a huge blob just to note its path —
+                    // that would read the bytes into memory on every replay.
+                    const estimated = data.startsWith('data:') ? dataUrlBytes(data) : localCacheBytes(data);
+                    if (estimated !== undefined && estimated > MODEL_INLINE_PART_MAX_BYTES) return undefined;
                     try {
                         let bytes: Buffer | undefined;
                         if (data.startsWith('data:')) {
@@ -14892,9 +14948,25 @@ Write it in the same language as the user's message (or the agent's reply if the
                 if (isTextLikeAttachment(filePart.mediaType, filename) && dataStr?.startsWith('data:')) {
                     const decoded = decodeDataUrl(dataStr);
                     if (decoded && (isTextMediaType(filePart.mediaType) || looksLikeText(decoded.data))) {
-                        const text = decoded.data.toString('utf-8');
                         const prefix = filename ? `[File: ${filename}]\n` : '';
-                        newContent.push({ type: 'text', text: prefix + text } as TextPart);
+                        const total = decoded.data.length;
+                        const budget = Math.min(MODEL_INLINE_PART_MAX_BYTES, inlineBudgetLeft());
+                        if (budget <= 0) {
+                            newContent.push(omittedInlineNote(filename, filePart.mediaType, total, `this request's inline attachment budget (${Math.round(MODEL_INLINE_TOTAL_MAX_BYTES / 1_048_576)} MB) is used up.`));
+                            continue;
+                        }
+                        if (total > budget) {
+                            const head = decoded.data.subarray(0, budget).toString('utf-8');
+                            takeInline(budget);
+                            newContent.push({
+                                type: 'text',
+                                text: `${prefix}${head}\n[File truncated: showing the first ${Math.max(1, Math.round(budget / 1024))} KB of ${total >= 1_048_576 ? `${(total / 1_048_576).toFixed(1)} MB` : `${Math.round(total / 1024)} KB`}; the full file stays on disk.]`,
+                            } as TextPart);
+                            console.log(`[processFilePartsToText] Truncated text attachment ${filename || '(unnamed)'} to ${budget} of ${total} bytes`);
+                            continue;
+                        }
+                        takeInline(total);
+                        newContent.push({ type: 'text', text: prefix + decoded.data.toString('utf-8') } as TextPart);
                         continue;
                     }
                 }
@@ -14902,10 +14974,15 @@ Write it in the same language as the user's message (or the agent's reply if the
                 // Handle DOCX files
                 if (isDocx(filePart.mediaType) && dataStr?.startsWith('data:')) {
                     const decoded = decodeDataUrl(dataStr);
+                    if (decoded && !inlineAllowed(decoded.data.length)) {
+                        newContent.push(omittedInlineNote(filename, filePart.mediaType || 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', decoded.data.length, `it is over the ${Math.round(MODEL_INLINE_PART_MAX_BYTES / 1_048_576)} MB per-attachment / ${Math.round(MODEL_INLINE_TOTAL_MAX_BYTES / 1_048_576)} MB per-request inline limit.`));
+                        continue;
+                    }
                     if (decoded) {
                         try {
                             const result = await mammoth.extractRawText({ buffer: decoded.data });
                             const prefix = filename ? `[File: ${filename}]\n` : '';
+                            takeInline(decoded.data.length);
                             newContent.push({ type: 'text', text: prefix + result.value } as TextPart);
                             continue;
                         } catch (e) {
@@ -15010,8 +15087,21 @@ Write it in the same language as the user's message (or the agent's reply if the
                 // straight through and the request fails. See PM: image-base64-inline.
                 const fileUrl = dataStr && !dataStr.startsWith('data:') ? dataStr : undefined;
                 if (fileUrl) {
+                    // T-558: a huge local attachment (e.g. the 126 MB zip) is
+                    // neither read nor inlined: note it explicitly instead.
+                    const cached = localCacheBytes(fileUrl);
+                    if (cached !== undefined && !inlineAllowed(cached)) {
+                        console.log(`[processFilePartsToText] Omitted oversized attachment ${filename || fileUrl} (${cached} bytes)`);
+                        newContent.push((await saveForTools(filePart.mediaType, fileUrl)) ?? omittedInlineNote(filename, filePart.mediaType, cached, `it is over the ${Math.round(MODEL_INLINE_PART_MAX_BYTES / 1_048_576)} MB per-attachment / ${Math.round(MODEL_INLINE_TOTAL_MAX_BYTES / 1_048_576)} MB per-request inline limit.`));
+                        continue;
+                    }
                     const inlined = await this.inlineLocalFileUrl(fileUrl, filePart.mediaType);
                     if (inlined) {
+                        const inlinedBytes = dataUrlBytes(inlined);
+                        if (!inlineAllowed(inlinedBytes)) {
+                            newContent.push((await saveForTools(filePart.mediaType, fileUrl)) ?? omittedInlineNote(filename, filePart.mediaType, inlinedBytes, `it is over the ${Math.round(MODEL_INLINE_PART_MAX_BYTES / 1_048_576)} MB per-attachment / ${Math.round(MODEL_INLINE_TOTAL_MAX_BYTES / 1_048_576)} MB per-request inline limit.`));
+                            continue;
+                        }
                         // inlineLocalFileUrl may correct the media type from the
                         // actual bytes; keep the part's declared mediaType in sync
                         // with the data-URL header so providers that read either
@@ -15021,6 +15111,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                         const placeholder = unsupportedPlaceholder(inlinedType, inlined, true)
                             ? ((await saveForTools(inlinedType, inlined)) ?? unsupportedPlaceholder(inlinedType, inlined))
                             : undefined;
+                        if (!placeholder) takeInline(inlinedBytes);
                         newContent.push(placeholder ?? ({ ...filePart, mediaType: inlinedType, data: inlined } as FilePart));
                         continue;
                     }
@@ -15029,6 +15120,14 @@ Write it in the same language as the user's message (or the agent's reply if the
                         newContent.push({ type: 'text', text: missingAttachmentNote(filename, filePart.mediaType) } as TextPart);
                         continue;
                     }
+                }
+
+                // T-558: an inline data-URL image/PDF part still counts against
+                // the request's inline budget.
+                const inlineSize = dataStr?.startsWith('data:') ? dataUrlBytes(dataStr) : undefined;
+                if (inlineSize !== undefined && !inlineAllowed(inlineSize)) {
+                    newContent.push(omittedInlineNote(filename, filePart.mediaType, inlineSize, `it is over the ${Math.round(MODEL_INLINE_PART_MAX_BYTES / 1_048_576)} MB per-attachment / ${Math.round(MODEL_INLINE_TOTAL_MAX_BYTES / 1_048_576)} MB per-request inline limit.`));
+                    continue;
                 }
 
                 // Correct a mislabeled image data URL against its actual bytes.
@@ -15044,6 +15143,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                         const b64 = dataStr.slice(comma + 1);
                         const sniffed = sniffImageMediaTypeFromBase64(b64);
                         if (sniffed && sniffed !== filePart.mediaType) {
+                            if (inlineSize !== undefined) takeInline(inlineSize);
                             newContent.push({
                                 ...filePart,
                                 mediaType: sniffed,
@@ -15062,6 +15162,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                         ? ((await saveForTools(filePart.mediaType || 'application/octet-stream', dataStr)) ??
                           unsupportedPlaceholder(filePart.mediaType, dataStr))
                         : undefined;
+                if (!trailingPlaceholder && inlineSize !== undefined) takeInline(inlineSize);
                 newContent.push(trailingPlaceholder ?? part);
             }
 
@@ -15178,6 +15279,13 @@ Write it in the same language as the user's message (or the agent's reply if the
                 if (cacheName) {
                     const cachePath = path.join(this.galleryCacheDir, decodeURIComponent(cacheName));
                     if (fs.existsSync(cachePath)) {
+                        // T-558: never read a huge cached file into memory just to
+                        // base64-inline it; the caller turns undefined into a note.
+                        const cacheStat = fs.statSync(cachePath);
+                        if (cacheStat.size > MODEL_INLINE_TOTAL_MAX_BYTES) {
+                            console.warn(`[processFilePartsToText] Not inlining ${cachePath}: ${cacheStat.size} bytes exceeds the ${MODEL_INLINE_TOTAL_MAX_BYTES} byte inline cap`);
+                            return undefined;
+                        }
                         const buf = await fs.promises.readFile(cachePath);
                         // Prefer the actual bytes over the declared/stored media type:
                         // the cache filename's extension can disagree with the content
@@ -15205,7 +15313,17 @@ Write it in the same language as the user's message (or the agent's reply if the
                 console.warn(`[processFilePartsToText] failed to fetch local file url ${loopbackUrl}: ${resp.status}`);
                 return undefined;
             }
+            const declaredLength = Number(resp.headers.get('content-length') || 0);
+            if (declaredLength > MODEL_INLINE_TOTAL_MAX_BYTES) {
+                console.warn(`[processFilePartsToText] Not inlining ${loopbackUrl}: ${declaredLength} bytes exceeds the ${MODEL_INLINE_TOTAL_MAX_BYTES} byte inline cap`);
+                await resp.body?.cancel().catch(() => undefined);
+                return undefined;
+            }
             const buf = Buffer.from(await resp.arrayBuffer());
+            if (buf.length > MODEL_INLINE_TOTAL_MAX_BYTES) {
+                console.warn(`[processFilePartsToText] Not inlining ${loopbackUrl}: ${buf.length} bytes exceeds the ${MODEL_INLINE_TOTAL_MAX_BYTES} byte inline cap`);
+                return undefined;
+            }
             // Sniff the real bytes first; the declared type and the served
             // content-type can both be wrong (see sniffImageMediaType).
             const resolvedType = sniffImageMediaType(buf) || mediaType || resp.headers.get('content-type')?.split(';')[0]?.trim() || 'image/png';
@@ -24507,8 +24625,14 @@ Write it in the same language as the user's message (or the agent's reply if the
             server: this.server,
             verifyClient: ({ req }, done) => done(checkRequest(req).ok, 403, ORIGIN_REFUSED),
         });
+        // T-558: a frame over ws's payload limit used to be an uncaughtException
+        // ("RangeError: Max payload size exceeded") that tore down the whole
+        // process / bridge. Handle the server and socket errors and close only
+        // the offending socket.
+        this.wss.on('error', err => console.error('[WS] server error:', err instanceof Error ? err.message : String(err)));
 
         this.wss.on('connection', (ws, req) => {
+            ws.on('error', err => console.error('[WS] socket error:', err instanceof Error ? err.message : String(err)));
             const url = new URL(req.url || '', `http://${req.headers.host}`);
             const path = url.pathname;
             if (mobilePush?.isRevoked(req.headers[MOBILE_DEVICE_HEADER])) {

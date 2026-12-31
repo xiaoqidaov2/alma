@@ -189,12 +189,18 @@ func LLMFetch(o LLMFetchOptions) func(*http.Request) (*http.Response, error) {
 		if req.Header.Get(hintServiceTier) != "" {
 			req = withServiceTier(req)
 		}
+		// The configured header timer is what Settings → Network shows; the
+		// effective timer is the bound actually enforced (T-558): 0 is no
+		// longer an unbounded wait, and an explicit value is capped at the
+		// safety maximum (a model server on this machine gets the longer one).
+		local := req.Context().Value(localModelKey{}) != nil
 		timeoutMs = localHeaderLimit(req.Context(), timeoutMs)
 		if timeoutMs <= 0 {
 			timeoutMs = 0
 		} else {
 			timeoutMs = jsClamp(timeoutMs, 1_000, maxLLMTimerMs)
 		}
+		effectiveHeaderMs, headerSource := effectiveLLMHeaderTimeout(timeoutMs, local)
 		var logPrefix string
 		if s.RequestLog {
 			logPrefix = fmt.Sprintf("%s %s%s", strings.ToUpper(orGET(req.Method)), req.URL.Host, req.URL.Path)
@@ -203,44 +209,41 @@ func LLMFetch(o LLMFetchOptions) func(*http.Request) (*http.Response, error) {
 			}
 		}
 
+		// Hard request-body cap: an oversized context fails fast with a
+		// message the turn shows the user instead of wedging the tunnel.
+		if req.Body != nil && req.Body != http.NoBody && req.ContentLength > maxLLMRequestBodyBytes {
+			o.logRequest(logPrefix, fmt.Sprintf("attempt 1/1 timeout=%sms -> FAILED before send: request body %s exceeds %s", fmtMs(timeoutMs), fmtBytes(req.ContentLength), fmtBytes(maxLLMRequestBodyBytes)))
+			return nil, errRequestTooLarge(req.ContentLength)
+		}
+
 		ctx, cancel := context.WithCancel(req.Context())
-		var mu sync.Mutex
-		done, fired := false, false
-		var timer *time.Timer
-		if timeoutMs > 0 {
-			timer = time.AfterFunc(time.Duration(timeoutMs*float64(time.Millisecond)), func() {
-				mu.Lock()
-				if !done {
-					fired = true
-					cancel()
-				}
-				mu.Unlock()
-			})
+		p := newLLMPhaseTracker(cancel, effectiveHeaderMs, proxyDesc)
+		p.startTotal()
+		body := req.Body
+		if body != nil && body != http.NoBody {
+			req = req.Clone(ctx)
+			req.Body = &llmProgressBody{rc: body, p: p}
+		} else {
+			req = req.WithContext(ctx)
+			p.finishUpload()
 		}
+		p.armUpload(req.ContentLength)
 		started := time.Now()
-		resp, err := client.Do(req.WithContext(ctx))
-		mu.Lock()
-		done = true
-		timedOut := fired
-		mu.Unlock()
-		if timer != nil {
-			timer.Stop()
-		}
+		resp, err := client.Do(req)
+		p.responseArrived()
 		elapsed := time.Since(started).Milliseconds()
-		if timedOut {
-			if err == nil {
+		if reason := p.abortedReason(); reason != "" {
+			if err == nil && resp != nil {
 				resp.Body.Close()
 			}
 			cancel()
-			o.logRequest(logPrefix, fmt.Sprintf("attempt 1/1 timeout=%sms -> FAILED after %dms: header timeout", fmtMs(timeoutMs), elapsed))
-			// createAbortController's reason, which fetch rejects with.
-			msg := llmTimeoutMessage(timeoutMs)
-			if proxyDesc != "" {
-				msg += " [via " + proxyDesc + "]"
-			}
-			return nil, errors.New(msg)
+			p.stopAll()
+			label := phaseLabel(reason)
+			o.logRequest(logPrefix, fmt.Sprintf("attempt 1/1 timeout=%sms -> FAILED after %dms: %s", fmtMs(timeoutMs), elapsed, label))
+			return nil, errors.New(p.errorMessage(reason, timeoutMs, effectiveHeaderMs, headerSource))
 		}
 		if err != nil {
+			p.stopAll()
 			cancel()
 			why := err.Error()
 			if req.Context().Err() != nil {
@@ -253,9 +256,331 @@ func LLMFetch(o LLMFetchOptions) func(*http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		o.logRequest(logPrefix, fmt.Sprintf("attempt 1/1 timeout=%sms -> HTTP %d headers in %dms", fmtMs(timeoutMs), resp.StatusCode, elapsed))
-		resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+		resp.Body = &llmDeadlineBody{ReadCloser: resp.Body, p: p, cancel: cancel}
 		return resp, nil
 	}))
+}
+
+// Segmented model-request bounds (T-558). A request is bounded in each phase
+// so a stalled tunnel / upload / silent upstream cannot keep a turn
+// generating forever:
+//
+//   - connect: llmConnectTimeoutMs (10s dial) + TLS handshake (15s), netfetch.go
+//   - upload: no body write progress for llmUploadStall (20s), or the whole
+//     body taking longer than llmUploadTotal (120s)
+//   - response headers / first byte: effectiveLLMHeaderTimeout — the
+//     configured network.llmTimeout when set, else 300s; capped at 600s
+//     (15 min for a model server on this machine/LAN, which reads a long
+//     prompt in silence). The timer starts once the request body is uploaded,
+//     so a large slow context does not eat the first-byte budget.
+//   - whole request: llmRequestTotal (20 min) — the stream's own silence is
+//     bounded by turns/watchdog.go (60s, 4x reasoning, 3x image gen, 5x cron)
+//     and the 4h turn cap; a successor chunk resets that watchdog, not this.
+//
+// Values chosen so a healthy large context (a few MB over a normal link,
+// seconds to upload) and a slow reasoning first token (minutes) fit with room
+// to spare, while a dead tunnel fails in ~20s and no phase waits forever.
+var (
+	llmUploadStall  = 20 * time.Second
+	llmUploadTotal  = 120 * time.Second
+	llmRequestTotal = 20 * time.Minute
+)
+
+const (
+	llmHeaderDefaultMs     = 300_000 // DEFAULT_LLM_TIMEOUT_MS
+	llmHeaderMaxMs         = 600_000 // 10 min ceiling for remote providers
+	llmLocalHeaderMaxMs    = 900_000 // 15 min ceiling for a local model server
+	maxLLMRequestBodyBytes = 24 << 20
+)
+
+// effectiveLLMHeaderTimeout is the bound armed for the wait for response
+// headers: the configured value (10s–cap) when set, else the default safety
+// cap. A caller-configured 0 used to mean "no limit"; it now gets the cap so
+// no request can wait forever.
+func effectiveLLMHeaderTimeout(configured float64, local bool) (float64, string) {
+	max := float64(llmHeaderMaxMs)
+	if local {
+		max = llmLocalHeaderMaxMs
+	}
+	switch {
+	case math.IsNaN(configured) || math.IsInf(configured, 0) || configured <= 0:
+		if local {
+			return max, "local model safety cap"
+		}
+		return float64(llmHeaderDefaultMs), "default safety cap"
+	case local && configured >= llmHeaderDefaultMs:
+		return max, "local model safety cap"
+	case configured < 1_000:
+		return 1_000, "per-request timeout"
+	case configured > max:
+		return max, "safety cap"
+	default:
+		return configured, "per-request timeout"
+	}
+}
+
+// llmPhaseTracker bounds the upload, header and total phases of one request.
+// Timers call abort(), which records the first reason and cancels the request
+// context — which aborts the HTTP exchange, body write included.
+type llmPhaseTracker struct {
+	mu       sync.Mutex
+	reason   string
+	cancel   context.CancelFunc
+	proxy    string
+	headerMs float64
+	sent     int64
+	content  int64
+	header   *time.Timer
+	upStall  *time.Timer
+	upTotal  *time.Timer
+	total    *time.Timer
+	upDone   bool
+}
+
+func newLLMPhaseTracker(cancel context.CancelFunc, headerMs float64, proxy string) *llmPhaseTracker {
+	return &llmPhaseTracker{cancel: cancel, headerMs: headerMs, proxy: proxy, content: -1}
+}
+
+func (p *llmPhaseTracker) abort(reason string) {
+	p.mu.Lock()
+	if p.reason == "" {
+		p.reason = reason
+		p.mu.Unlock()
+		p.cancel()
+		return
+	}
+	p.mu.Unlock()
+}
+
+func (p *llmPhaseTracker) startTotal() {
+	if llmRequestTotal > 0 {
+		p.mu.Lock()
+		if p.reason == "" {
+			p.total = time.AfterFunc(llmRequestTotal, func() { p.abort("request_timeout") })
+		}
+		p.mu.Unlock()
+	}
+}
+
+// armUpload starts the upload stall/total timers for a request carrying a
+// body (contentLength < 0: unknown length, still bounded).
+func (p *llmPhaseTracker) armUpload(contentLength int64) {
+	if contentLength == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.reason != "" || p.upDone {
+		return
+	}
+	p.content = contentLength
+	if llmUploadStall > 0 {
+		p.upStall = time.AfterFunc(llmUploadStall, func() { p.abort("upload_stalled") })
+	}
+	if llmUploadTotal > 0 {
+		p.upTotal = time.AfterFunc(llmUploadTotal, func() { p.abort("upload_timeout") })
+	}
+}
+
+// progress is one Read from the request body. The transport reads the body as
+// it writes it, so a blocked socket stops these reads and the stall timer
+// fires; a body larger than the cap aborts as soon as it is noticed.
+func (p *llmPhaseTracker) progress(n int) {
+	if n <= 0 {
+		return
+	}
+	p.mu.Lock()
+	p.sent += int64(n)
+	tooLarge := p.sent > maxLLMRequestBodyBytes && p.reason == "" && !p.upDone
+	if !tooLarge && p.reason == "" && !p.upDone && llmUploadStall > 0 {
+		if p.upStall != nil {
+			p.upStall.Stop()
+		}
+		p.upStall = time.AfterFunc(llmUploadStall, func() { p.abort("upload_stalled") })
+	}
+	p.mu.Unlock()
+	if tooLarge {
+		p.abort("too_large")
+	}
+}
+
+// finishUpload stops the upload timers and starts the header timer: the
+// first-byte budget begins once the body is on the wire.
+func (p *llmPhaseTracker) finishUpload() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.upDone {
+		return
+	}
+	p.upDone = true
+	if p.upStall != nil {
+		p.upStall.Stop()
+		p.upStall = nil
+	}
+	if p.upTotal != nil {
+		p.upTotal.Stop()
+		p.upTotal = nil
+	}
+	if p.reason == "" && p.header == nil && p.headerMs > 0 {
+		p.header = time.AfterFunc(time.Duration(p.headerMs*float64(time.Millisecond)), func() { p.abort("header_timeout") })
+	}
+}
+
+// responseArrived stops the upload/header timers once client.Do returned.
+func (p *llmPhaseTracker) responseArrived() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.upDone = true
+	if p.upStall != nil {
+		p.upStall.Stop()
+		p.upStall = nil
+	}
+	if p.upTotal != nil {
+		p.upTotal.Stop()
+		p.upTotal = nil
+	}
+	if p.header != nil {
+		p.header.Stop()
+		p.header = nil
+	}
+}
+
+func (p *llmPhaseTracker) stopAll() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.upDone = true
+	if p.upStall != nil {
+		p.upStall.Stop()
+		p.upStall = nil
+	}
+	if p.upTotal != nil {
+		p.upTotal.Stop()
+		p.upTotal = nil
+	}
+	if p.header != nil {
+		p.header.Stop()
+		p.header = nil
+	}
+	if p.total != nil {
+		p.total.Stop()
+		p.total = nil
+	}
+}
+
+func (p *llmPhaseTracker) abortedReason() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reason
+}
+
+func phaseLabel(reason string) string {
+	switch reason {
+	case "header_timeout":
+		return "header timeout"
+	case "upload_stalled":
+		return "upload stalled"
+	case "upload_timeout":
+		return "upload timeout"
+	case "too_large":
+		return "request too large"
+	case "request_timeout":
+		return "request total timeout"
+	}
+	return reason
+}
+
+func fmtBytes(n int64) string {
+	if n >= 1<<20 {
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	}
+	return fmt.Sprintf("%d KB", (n+1023)/1024)
+}
+
+func (p *llmPhaseTracker) errorMessage(reason string, configured, effective float64, source string) string {
+	p.mu.Lock()
+	sent, content := p.sent, p.content
+	p.mu.Unlock()
+	var msg string
+	switch reason {
+	case "header_timeout":
+		switch {
+		case configured <= 0:
+			msg = fmt.Sprintf("Request timeout: no response headers within %ds (default safety cap; network.llmTimeout is 0 — Settings → Network → AI Generation Timeouts)", int(math.Floor(effective/1000+0.5)))
+		case effective != configured:
+			msg = fmt.Sprintf("Request timeout: no response headers within %ds (capped from %ds; network.llmTimeout — Settings → Network → AI Generation Timeouts)", int(math.Floor(effective/1000+0.5)), int(math.Floor(configured/1000+0.5)))
+		default:
+			msg = llmTimeoutMessage(effective)
+		}
+	case "upload_stalled":
+		msg = fmt.Sprintf("Request body upload stalled: no progress for %ds (sent %s of %s). The connection to the model provider stopped draining; the turn was ended.", int(llmUploadStall.Seconds()), fmtBytes(sent), fmtByteCount(content))
+	case "upload_timeout":
+		msg = fmt.Sprintf("Request body upload timed out after %ds (sent %s of %s).", int(llmUploadTotal.Seconds()), fmtBytes(sent), fmtByteCount(content))
+	case "too_large":
+		msg = errRequestTooLarge(sent).Error()
+	case "request_timeout":
+		msg = fmt.Sprintf("Model request exceeded the %d-minute total limit; the turn was ended.", int(llmRequestTotal.Minutes()))
+	default:
+		msg = "Model request failed: " + reason
+	}
+	if p.proxy != "" && reason != "too_large" {
+		msg += " [via " + p.proxy + "]"
+	}
+	return msg
+}
+
+func fmtByteCount(n int64) string {
+	if n < 0 {
+		return "unknown size"
+	}
+	return fmtBytes(n)
+}
+
+func errRequestTooLarge(n int64) error {
+	return fmt.Errorf("Request too large: request body is %s (limit %s) — the context or attachments for this turn must be reduced", fmtBytes(n), fmtBytes(maxLLMRequestBodyBytes))
+}
+
+type llmProgressBody struct {
+	rc io.ReadCloser
+	p  *llmPhaseTracker
+}
+
+func (b *llmProgressBody) Read(buf []byte) (int, error) {
+	n, err := b.rc.Read(buf)
+	if n > 0 {
+		b.p.progress(n)
+	}
+	if err == io.EOF {
+		b.p.finishUpload()
+	}
+	return n, err
+}
+
+func (b *llmProgressBody) Close() error { return b.rc.Close() }
+
+// llmDeadlineBody keeps the total-request timer alive while the response body
+// streams, reports a clear error when it fires, and cancels/cleans up on Close.
+type llmDeadlineBody struct {
+	io.ReadCloser
+	p      *llmPhaseTracker
+	cancel context.CancelFunc
+}
+
+func (b *llmDeadlineBody) Read(buf []byte) (int, error) {
+	n, err := b.ReadCloser.Read(buf)
+	if err != nil && err != io.EOF {
+		if reason := b.p.abortedReason(); reason == "request_timeout" {
+			b.p.stopAll()
+			return n, errors.New(b.p.errorMessage(reason, 0, 0, ""))
+		}
+	}
+	return n, err
+}
+
+func (b *llmDeadlineBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.p.stopAll()
+	b.cancel()
+	return err
 }
 
 func orGET(m string) string {

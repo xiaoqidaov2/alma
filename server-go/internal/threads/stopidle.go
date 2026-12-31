@@ -52,6 +52,15 @@ func (s *Service) Stop(threadID string) bool {
 	if s.StopIdle(threadID) || s.stopPrep(threadID) {
 		return true
 	}
+	// A Go-owned generation is aborted in this process directly (serveStop):
+	// its model request lives here, and the stop must not depend on Node's
+	// bridge being up (T-558 — a room Stop used to round-trip through Node
+	// and did nothing when Node was down or wedged).
+	if turnID, ok := s.ctl.Gen.GoTurn(threadID); ok && turnID != "" {
+		if s.serveStop(nil, threadID, turnID) {
+			return true
+		}
+	}
 	if s.nodeLessTurn(s.goTurnOf(threadID)) {
 		return s.localStopTurn(threadID) // Go's alone, with Node up too
 	}

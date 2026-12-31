@@ -37,8 +37,57 @@ import (
 	"os"
 	"time"
 
+	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
 )
+
+// maxBridgeLastSentBytes caps the diagnostic lastSentModelMessages a Go turn
+// returns on the finish frame: Node's ws receiver refuses frames over 100 MiB
+// and the turn's finish would be lost with the socket.
+const maxBridgeLastSentBytes = 2 << 20
+
+// finishFailedFallback settles a Go turn whose finish call to Node failed
+// (the bridge dropped mid-turn, e.g. Node crashed on an oversized frame):
+// is_generating must not stay 1 and the client must still be told the turn
+// ended. Broadcasts are best-effort (the bridge may be down); the DB write
+// is what the next snapshot reads.
+func (t *turn) finishFailedFallback(terr *nodebridge.TurnError) {
+	if t.nodeLess() {
+		return
+	}
+	threadID := t.p.ThreadID
+	ctx, cancel := context.WithTimeout(context.Background(), broadcastTimeout)
+	defer cancel()
+	if db := t.r.DB; db != nil {
+		if conn := db(); conn != nil {
+			if _, err := conn.ExecContext(ctx, `UPDATE chat_threads SET is_generating = 0, updated_at = ? WHERE id = ?`, jsISO(time.Now()), threadID); err != nil {
+				log.Printf("[turns] go turn %s: fallback is_generating: %v", t.p.TurnID, err)
+			}
+		}
+	}
+	if t.r.Threads != nil {
+		if err := t.r.Threads.Broadcast(ctx, "thread_generating", map[string]any{"id": threadID, "isGenerating": false}, nil); err != nil {
+			log.Printf("[turns] go turn %s: fallback thread_generating: %v", t.p.TurnID, err)
+		}
+		if terr != nil && terr.Name != "AbortError" {
+			if g, _ := t.localErrorPayload(terr); g != nil {
+				if err := t.r.Threads.Broadcast(ctx, "generation_error", jsonx.Marshal(g), nil); err != nil {
+					log.Printf("[turns] go turn %s: fallback generation_error: %v", t.p.TurnID, err)
+				}
+			}
+			if src := t.localSource(); isAutomatedFailureNoticeSource(src) {
+				t.writeFailureNotice(ctx, failureNoticeText(src, u16(terr.Message)))
+			}
+		} else {
+			if err := t.r.Threads.Broadcast(ctx, "generation_stopped", map[string]any{"threadId": threadID}, nil); err != nil {
+				log.Printf("[turns] go turn %s: fallback generation_stopped: %v", t.p.TurnID, err)
+			}
+		}
+	}
+	if t.r.EndGen != nil {
+		t.r.EndGen(threadID, t.p.TurnID)
+	}
+}
 
 func endStateInGo() bool {
 	return os.Getenv("ALMA_NODE_TURN_END_STATE") != "1" && os.Getenv("ALMA_NODE_TURN_FINISH") != "1"

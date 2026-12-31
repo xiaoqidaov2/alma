@@ -3,6 +3,7 @@ package turns
 import (
 	"context"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -150,7 +151,9 @@ func (w *watchdog) fire(epoch uint64) {
 	w.stopKeepaliveLocked()
 	w.thresholdMs, w.reason = w.threshold()
 	w.duringTool = w.inTool && w.toolMs > 0
+	thresholdMs, reason, during := w.thresholdMs, w.reason, w.duringTool
 	w.mu.Unlock()
+	log.Printf("[StreamTimeout] watchdog fired: %s (thresholdMs=%v duringTool=%v)", reason, thresholdMs, during)
 	w.cancel()
 }
 
@@ -169,14 +172,17 @@ func (w *watchdog) fireKeepalive(epoch uint64, ms float64) {
 	w.thresholdMs = ms
 	w.reason = fmt.Sprintf("No LLM streaming data or keepalives for %vms on a transport that had been sending keepalives (treating as a dead stream rather than a slow one)", ms)
 	w.duringTool = false
+	reason := w.reason
 	w.mu.Unlock()
+	log.Printf("[StreamTimeout] watchdog fired: %s (thresholdMs=%v)", reason, ms)
 	w.cancel()
 }
 
 // localModelIdleMs is a local model server's silence limit in place of the
 // automatic one: it reads the whole prompt before its first word, minutes on
-// an ordinary computer (X: @FreedomAIG).
-const localModelIdleMs = 3_600_000
+// an ordinary computer (X: @FreedomAIG). T-558: 15 minutes, not an hour —
+// still generous for prompt ingestion, no longer an effectively infinite wait.
+const localModelIdleMs = 900_000
 
 // localModel notes that the step's request goes to a model server on the
 // user's own computer or network. A limit the user set themselves holds
