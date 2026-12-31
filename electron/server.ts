@@ -35005,10 +35005,11 @@ ${memoryList}`;
                     // Handle stream inactivity timeout and other retryable API errors with exponential backoff
                     if (error instanceof Error && isRetryableError(error)) {
                         const isTimeout = error.message === 'STREAM_INACTIVITY_TIMEOUT';
-                        // T-558: a stalled stream gets one retry (2 attempts total).
-                        const canRetry = retryBudget.fail() && !(isTimeout && retryBudget.attempt >= 2);
-                        const errorType = isTimeout ? 'stream inactivity timeout' : `retryable error (${error.message.slice(0, 80)})`;
                         const attemptProgressed = lastAttempt?.hadFinishedToolStep === true;
+                        // T-558: a stalled stream gets one retry (2 attempts total) unless
+                        // the failed attempt finished a tool step (real progress resets it).
+                        const canRetry = retryBudget.fail() && !(isTimeout && retryBudget.attempt >= 2 && !attemptProgressed);
+                        const errorType = isTimeout ? 'stream inactivity timeout' : `retryable error (${error.message.slice(0, 80)})`;
                         if (!canRetry) {
                             console.log(
                                 `[RETRY] ${errorType}, retry attempt ${retryBudget.attempt}/${GENERATION_RETRY_MAX} (${retryBudget.failures} failure(s) this turn)${this.formatRetryDiag(error, attemptProgressed, false)}`
