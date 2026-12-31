@@ -115,7 +115,20 @@ func run() error {
 	if p.out, err = filepath.Abs(p.out); err != nil {
 		return err
 	}
-	if p.version == "" {
+	if p.channel == "stage2" {
+		// The stage2 fork branch stamps builds from package.json alone:
+		// its workflow once hardcoded a stale -version (0.4.3160) that
+		// disagreed with the code inside the package. Ignore -version
+		// here so filename, VERSION and self-reported version agree.
+		v, err := repoVersion(p.repo)
+		if err != nil {
+			return err
+		}
+		if p.version != "" && p.version != v {
+			logf("stage2: ignoring -version %s, stamping package.json version %s", p.version, v)
+		}
+		p.version = v
+	} else if p.version == "" {
 		if p.version, err = repoVersion(p.repo); err != nil {
 			return err
 		}
