@@ -201,6 +201,9 @@ func (t *turn) localShell(ctx context.Context, storageID string, e *nodebridge.T
 		return true
 	default:
 		canRetry := budgetFail(&st)
+		if e != nil && e.Message == "STREAM_INACTIVITY_TIMEOUT" && st.Attempt >= timeoutRetryMaxAttempts {
+			canRetry = false
+		}
 		progressed := t.wroteStep.Load()
 		// Another model is waiting (chat.fallbackModels): it takes over
 		// after a few failures in a row, not after the whole budget.
