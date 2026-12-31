@@ -296,7 +296,11 @@ func TestGoServedStopOrder(t *testing.T) {
 			t.Fatalf("releases: %v", evs)
 		}
 	}
-	want := []string{"hold u1", "close u1", "abort u1", "node:broadcast thread_generating", "node:broadcast generation_stopped", "settle u1", "node:message stop_generation"}
+	// T-558: Go aborts the turn and clears is_generating first (Stop is
+	// immediate and does not depend on Node), then runs Node's half and the
+	// settle, and only then opens the runner's gate so its stopped row lands
+	// after the stop broadcasts.
+	want := []string{"hold u1", "abort u1", "node:broadcast thread_generating", "node:broadcast generation_stopped", "node:fence", "close u1", "settle u1"}
 	last := -1
 	for _, w := range want {
 		i := indexOf(evs, w)
@@ -305,27 +309,27 @@ func TestGoServedStopOrder(t *testing.T) {
 		}
 		last = i
 	}
-	// The served stop's gate opens last: after the second stop reached Node
-	// and a fence after it came back. (The second stop's own hold, handed
-	// back, is released before it is forwarded.)
-	if l := len(evs); l < 2 || evs[l-1] != "release u1" || evs[l-2] != "node:fence" {
-		t.Fatalf("gate release %v, want it after the hand-back and a fence", evs)
+	// Both holds open last, after the drain's fence.
+	if l := len(evs); l < 3 || evs[l-1] != "release u1" || evs[l-2] != "release u1" || evs[l-3] != "node:fence" {
+		t.Fatalf("gate release %v, want both releases after a fence", evs)
 	}
-	// The second stop went to Node (Node's reset): one stop served in Go.
+	// Both frames were served in Go while the turn is Go-owned.
 	n := 0
 	for _, e := range evs {
 		if e == "node:broadcast generation_stopped" {
 			n++
 		}
 	}
-	if n != 1 {
+	if n != 2 {
 		t.Fatalf("%d Go-served stops: %v", n, evs)
 	}
 }
 
-// TestGoServedStopHandedBack: a turn that is not live in Node any more (it
-// finished, or a newer turn took the thread) gets Node's stop, unchanged.
-func TestGoServedStopHandedBack(t *testing.T) {
+// TestGoServedStopWhenNodeDoesNotConfirm: T-558 — when Node no longer holds
+// the generation (it crashed, dropped the bridge, or finished the controller
+// already), Go still aborts its turn and clears is_generating instead of
+// handing the stop back and leaving a zombie generating.
+func TestGoServedStopWhenNodeDoesNotConfirm(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		stopped bool
@@ -337,13 +341,16 @@ func TestGoServedStopHandedBack(t *testing.T) {
 			h.bridge.closeErr = tc.err
 			h.own(t)
 			h.write(t, `{"type":"stop_generation","data":{"threadId":"th1"}}`)
-			h.log.waitFor(t, "node:message stop_generation")
+			h.log.waitFor(t, "release u1")
 			evs := h.log.snapshot()
-			if indexOf(evs, "release u1") < 0 || indexOf(evs, "release u1") > indexOf(evs, "node:message stop_generation") {
-				t.Fatalf("gate not released before the hand-back: %v", evs)
+			if indexOf(evs, "abort u1") < 0 {
+				t.Fatalf("Go did not abort the turn: %v", evs)
 			}
-			if indexOf(evs, "abort u1") >= 0 || indexOf(evs, "node:broadcast thread_generating") >= 0 {
-				t.Fatalf("Go acted on a stop it handed back: %v", evs)
+			if indexOf(evs, "node:broadcast thread_generating") < 0 || indexOf(evs, "node:broadcast generation_stopped") < 0 {
+				t.Fatalf("Go did not clear generating after Node did not confirm: %v", evs)
+			}
+			if indexOf(evs, "node:message stop_generation") >= 0 {
+				t.Fatalf("stop handed back to Node after Go aborted: %v", evs)
 			}
 		})
 	}

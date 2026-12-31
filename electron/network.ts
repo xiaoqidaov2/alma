@@ -833,7 +833,76 @@ export function getProxyNodeAgent(target?: string): HttpAgent | undefined {
 
 const baseFetch: typeof fetch = globalThis.fetch.bind(globalThis);
 
-type InternalRequestInit = RequestInit & { dispatcher?: Dispatcher };
+type InternalRequestInit = RequestInit & { dispatcher?: Dispatcher; duplex?: 'half' };
+
+// T-558: segmented bounds for a model request body in Node (Go's LLMFetch has
+// the same shape). The header timer still bounds connect+upload+headers as a
+// whole; these catch a blocked upload quickly and cap the request body.
+const MODEL_REQUEST_MAX_BYTES = 24 * 1024 * 1024;
+const UPLOAD_STALL_MS = 20_000;
+const UPLOAD_TOTAL_MS = 120_000;
+
+type UploadBody = { body: BodyInit | null | undefined; hasBody: boolean };
+
+function uploadBodyBytes(body: BodyInit | null | undefined): number | null {
+    if (body == null) return null;
+    if (typeof body === 'string') return Buffer.byteLength(body);
+    if (body instanceof ArrayBuffer) return body.byteLength;
+    if (ArrayBuffer.isView(body)) return body.byteLength;
+    if (body instanceof URLSearchParams) return Buffer.byteLength(body.toString());
+    return null;
+}
+
+function wrapBodyForUpload(
+    body: BodyInit | null | undefined,
+    watch: { beginUpload: () => void; uploadProgress: () => void; finishUpload: () => void }
+): UploadBody {
+    let bytes: Uint8Array | null = null;
+    if (typeof body === 'string') bytes = Buffer.from(body, 'utf-8');
+    else if (body instanceof ArrayBuffer) bytes = new Uint8Array(body);
+    else if (ArrayBuffer.isView(body)) bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    else if (body instanceof URLSearchParams) bytes = Buffer.from(body.toString(), 'utf-8');
+    if (body == null) return { body, hasBody: false };
+    watch.beginUpload();
+    if (bytes) {
+        let offset = 0;
+        const src = bytes;
+        const stream = new ReadableStream<Uint8Array>({
+            pull(c) {
+                if (offset >= src.length) {
+                    watch.finishUpload();
+                    c.close();
+                    return;
+                }
+                const end = Math.min(src.length, offset + 64 * 1024);
+                watch.uploadProgress();
+                c.enqueue(src.subarray(offset, end));
+                offset = end;
+            },
+        });
+        return { body: stream, hasBody: true };
+    }
+    if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) {
+        const reader = body.getReader();
+        const stream = new ReadableStream<Uint8Array>({
+            async pull(c) {
+                const { done, value } = await reader.read();
+                if (done) {
+                    watch.finishUpload();
+                    c.close();
+                    return;
+                }
+                watch.uploadProgress();
+                c.enqueue(value);
+            },
+            cancel(reason) {
+                return reader.cancel(reason);
+            },
+        });
+        return { body: stream, hasBody: true };
+    }
+    return { body, hasBody: true };
+}
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -848,6 +917,7 @@ function createAbortController(signal: AbortSignal | null | undefined, timeoutMs
     const controller = new AbortController();
     let timedOut = false;
     let abortedExternally = false;
+    let timeoutReason = '';
     // The timer covers the wait for RESPONSE HEADERS only — it is cleared as soon
     // as fetch resolves, so a long streaming body is never cut by it. Say so in
     // the error: "Request timeout" alone left users guessing which layer fired.
@@ -855,9 +925,48 @@ function createAbortController(signal: AbortSignal | null | undefined, timeoutMs
         timeoutMs > 0
             ? setTimeout(() => {
                   timedOut = true;
-                  controller.abort(new Error(`Request timeout: no response headers within ${Math.round(timeoutMs / 1000)}s (${timeoutSource})`));
+                  timeoutReason = `Request timeout: no response headers within ${Math.round(timeoutMs / 1000)}s (${timeoutSource})`;
+                  controller.abort(new Error(timeoutReason));
               }, timeoutMs)
             : null;
+
+    // T-558: upload-phase bounds. Armed once the request carries a body; a
+    // stalled write (no pull progress for 20s) or an upload past 120s aborts
+    // the request and names the phase, instead of waiting out the header timer.
+    let uploadStallId: ReturnType<typeof setTimeout> | null = null;
+    let uploadTotalId: ReturnType<typeof setTimeout> | null = null;
+    let uploadActive = false;
+    const abortUpload = (reason: string) => {
+        timedOut = true;
+        if (!timeoutReason) timeoutReason = reason;
+        if (!controller.signal.aborted) controller.abort(new Error(reason));
+    };
+    const armStall = () => {
+        if (uploadStallId) clearTimeout(uploadStallId);
+        uploadStallId = setTimeout(
+            () => abortUpload(`Request body upload stalled: no progress for ${UPLOAD_STALL_MS / 1000}s (${timeoutSource})`),
+            UPLOAD_STALL_MS
+        );
+    };
+    const beginUpload = () => {
+        if (uploadActive) return;
+        uploadActive = true;
+        uploadTotalId = setTimeout(
+            () => abortUpload(`Request body upload timed out after ${UPLOAD_TOTAL_MS / 1000}s (${timeoutSource})`),
+            UPLOAD_TOTAL_MS
+        );
+        armStall();
+    };
+    const uploadProgress = () => {
+        if (uploadActive) armStall();
+    };
+    const finishUpload = () => {
+        uploadActive = false;
+        if (uploadStallId) clearTimeout(uploadStallId);
+        if (uploadTotalId) clearTimeout(uploadTotalId);
+        uploadStallId = null;
+        uploadTotalId = null;
+    };
 
     const onAbort = () => {
         abortedExternally = true;
@@ -881,6 +990,10 @@ function createAbortController(signal: AbortSignal | null | undefined, timeoutMs
         signal: controller.signal,
         timedOut: () => timedOut,
         abortedExternally: () => abortedExternally,
+        timeoutReason: () => timeoutReason,
+        beginUpload,
+        uploadProgress,
+        finishUpload,
         /**
          * The caller gets this response: its abort goes on ending the request
          * while the body is read. Without it a Stop in the middle of an answer
@@ -895,6 +1008,7 @@ function createAbortController(signal: AbortSignal | null | undefined, timeoutMs
         },
         cleanup: () => {
             if (timeoutId) clearTimeout(timeoutId);
+            finishUpload();
             if (!bodyHandedOver) stopFollowing();
         },
     };
@@ -1205,16 +1319,32 @@ const networkFetchOnce: typeof fetch = async (input, init = {}) => {
     );
     const log = settings.requestLog ? `${describeRequest(input, init.method)}${proxyDesc ? ` [via ${proxyDesc}]` : ''}` : null;
 
+    // T-558: fail fast on an oversized request body instead of wedging the
+    // upstream tunnel / bridge frame (Go's LLMFetch enforces the same cap).
+    const requestBodyBytes = uploadBodyBytes(init.body);
+    if (requestBodyBytes !== null && requestBodyBytes > MODEL_REQUEST_MAX_BYTES) {
+        const mb = (n: number) => `${(n / 1_048_576).toFixed(1)} MB`;
+        throw new Error(
+            `Request too large: request body is ${mb(requestBodyBytes)} (limit ${mb(MODEL_REQUEST_MAX_BYTES)}) — the context or attachments for this turn must be reduced`
+        );
+    }
+
     let attempt = 0;
     let lastError: unknown;
 
+    // Small request bodies are on the wire in one write; the header timer
+    // bounds them. Large (or unknown-length) bodies get the stream-wrapped
+    // upload watchdog so a blocked write is named and aborted in ~20s.
+    const watchUpload = init.body != null && (requestBodyBytes === null || requestBodyBytes > 256 * 1024);
     while (attempt <= retries) {
         const abortController = createAbortController(init.signal, timeoutMs, timeoutSource);
+        const wrappedBody = watchUpload ? wrapBodyForUpload(init.body, abortController) : null;
         let wait = retryDelayMs(attempt, null) ?? 0;
         const startedAt = Date.now();
         try {
             const response = await baseFetch(input, {
                 ...init,
+                ...(wrappedBody?.hasBody ? { body: wrappedBody.body, duplex: wrappedBody.body instanceof ReadableStream ? 'half' : undefined } : {}),
                 headers,
                 dispatcher: requestDispatcher,
                 signal: abortController.signal,
@@ -1240,7 +1370,7 @@ const networkFetchOnce: typeof fetch = async (input, init = {}) => {
             const abortTriggered = isAbortError(error);
             if (log) {
                 const why = abortController.timedOut()
-                    ? 'header timeout'
+                    ? abortController.timeoutReason() || 'timeout'
                     : abortController.abortedExternally()
                       ? 'aborted by caller'
                       : error instanceof Error
