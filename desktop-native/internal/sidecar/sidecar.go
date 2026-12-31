@@ -152,13 +152,17 @@ func StartWith(ctx context.Context, opts Options) (*Server, error) {
 
 // sidecarEnv strips Alma's macOS LaunchServices bundle identifier from the
 // sidecar's environment so unbundled helpers, shells, and scripts spawned by
-// the server never check in as extra Alma Dock icons on macOS 27+.
+// the server never check in as extra Alma Dock icons on macOS 27+. It also
+// strips an inherited ALMA_VERSION: that can be the previous release's
+// (a stale user environment surviving an in-place update), and command
+// re-adds the bundle's own version instead.
 func sidecarEnv(base []string) []string {
 	out := make([]string, 0, len(base))
 	for _, kv := range base {
-		if !strings.HasPrefix(kv, "__CFBundleIdentifier=") {
-			out = append(out, kv)
+		if strings.HasPrefix(kv, "__CFBundleIdentifier=") || strings.HasPrefix(kv, "ALMA_VERSION=") {
+			continue
 		}
+		out = append(out, kv)
 	}
 	return out
 }
@@ -174,6 +178,11 @@ func command(l *Launch, port int, opts Options) *exec.Cmd {
 		cmd.Env = append(cmd.Env, "ALMA_DATA_DIR="+d)
 	}
 	cmd.Env = append(cmd.Env, opts.Env...)
+	if l.Bundled && l.BundleDir != "" {
+		if v := BundleVersion(l.BundleDir); v != "" {
+			cmd.Env = append(cmd.Env, "ALMA_VERSION="+v)
+		}
+	}
 	// The app answers tool approvals itself (security.autoApproveToolRequests
 	// decides), as Electron does; headless alone would approve everything.
 	if os.Getenv("ALMA_TOOL_APPROVAL") == "" {

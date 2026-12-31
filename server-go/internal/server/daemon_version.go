@@ -6,21 +6,26 @@ import (
 	"strings"
 )
 
-// serverVersion resolves the Alma server version for /api/health:
-// ALMA_VERSION first, then server.mjs's "// alma-version: X" header, then
-// almapack's VERSION file ("alma-server X") beside the bundle, and finally
-// the binary's stamped BuildVersion.
+// serverVersion resolves the Alma server version for /api/health. The
+// bundle's own stamps win over the inherited ALMA_VERSION env: after an
+// in-place update replaced the binaries, a launcher (daemon definition,
+// desktop app inheriting a stale user environment) can still pass the
+// previous version, and health must report the code actually running,
+// not the caller's memory of it. Order: server.mjs's
+// "// alma-version: X" header, the binary's stamped BuildVersion,
+// almapack's VERSION file ("alma-server X") beside the bundle, and only
+// then ALMA_VERSION as a fallback for unstamped dev builds.
 func (s *Server) serverVersion() string {
-	if v := strings.TrimSpace(s.nodeGetenv("ALMA_VERSION")); v != "" {
+	if v := bundleVersion(s.nodeScript); v != "" {
 		return v
 	}
-	if v := bundleVersion(s.nodeScript); v != "" {
+	if v := strings.TrimSpace(s.cfg.BuildVersion); v != "" {
 		return v
 	}
 	if v := versionFileVersion(s.nodeGetenv("ALMA_APP_PATH"), s.nodeScript); v != "" {
 		return v
 	}
-	if v := strings.TrimSpace(s.cfg.BuildVersion); v != "" {
+	if v := strings.TrimSpace(s.nodeGetenv("ALMA_VERSION")); v != "" {
 		return v
 	}
 	return ""

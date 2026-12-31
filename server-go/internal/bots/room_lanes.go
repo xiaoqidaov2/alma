@@ -24,6 +24,7 @@ package bots
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	stdlog "log"
@@ -2061,10 +2062,67 @@ func roomUnreadSince(log []RoomLine, botID string, seen int64) []RoomLine {
 	return out
 }
 
+// roomFileMaxBytes caps one attachment carried into a lane turn, and
+// roomFilesMaxBytes caps the total. A big binary (e.g. a 126MB upgrade
+// zip posted to the room) must never ride into the model request: it is
+// inlined base64 at prepare time, and a failed lane re-reads the same
+// history on every retry, so copies stack until the provider 413s and
+// the bridge frame limit breaks (T-480: 160MB -> 321MB -> 481MB).
+// The file itself stays in the room attachment store; the bot can pull
+// it by hash instead of receiving it inline.
+const (
+	roomFileMaxBytes  = 20 << 20
+	roomFilesMaxBytes = 32 << 20
+)
+
+func roomFileSize(part any) int64 {
+	m, ok := part.(map[string]any)
+	if !ok {
+		return 0
+	}
+	switch v := m["size"].(type) {
+	case float64:
+		return int64(v)
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return n
+	}
+	if url, _ := m["url"].(string); strings.HasPrefix(url, "data:") {
+		// base64 inflates by 4/3; approximate the decoded size.
+		return int64(len(url)) * 3 / 4
+	}
+	return 0
+}
+
 func roomFiles(lines []RoomLine) []any {
 	var files []any
+	seen := map[string]bool{}
+	var total int64
 	for _, l := range lines {
-		files = append(files, l.FileParts...)
+		for _, part := range l.FileParts {
+			size := roomFileSize(part)
+			if size > roomFileMaxBytes || total+size > roomFilesMaxBytes {
+				continue
+			}
+			if m, ok := part.(map[string]any); ok {
+				key, _ := m["sha256"].(string)
+				if key == "" {
+					key, _ = m["url"].(string)
+				}
+				if key != "" {
+					if seen[key] {
+						continue
+					}
+					seen[key] = true
+				}
+			}
+			total += size
+			files = append(files, part)
+		}
 	}
 	return files
 }

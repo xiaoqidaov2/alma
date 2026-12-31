@@ -193,12 +193,17 @@ func ServerScriptVersion(dir string) string {
 	return ""
 }
 
-// BundleVersion reads the server version from a bundle directory: VERSION
-// ("alma-server X.Y.Z") first, then lib/server.mjs's "// alma-version: X.Y.Z"
-// header. Returns "" if neither exists.
+// BundleVersion reads the server version from a bundle directory:
+// lib/server.mjs's "// alma-version: X.Y.Z" header first (it is stamped
+// into the code that actually runs), then VERSION ("alma-server X.Y.Z").
+// An in-place update that replaced the binaries but not VERSION must not
+// keep reporting the previous release. Returns "" if neither exists.
 func BundleVersion(dir string) string {
 	if dir == "" {
 		return ""
+	}
+	if v := ServerScriptVersion(dir); v != "" {
+		return v
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "VERSION")); err == nil {
 		for _, line := range strings.Split(string(b), "\n") {
@@ -212,5 +217,5 @@ func BundleVersion(dir string) string {
 			return first
 		}
 	}
-	return ServerScriptVersion(dir)
+	return ""
 }

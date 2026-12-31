@@ -41,8 +41,12 @@ if (process.env.ALMA_STDIN_WATCHDOG === '1') {
 dropStrayGoGates(process.env);
 
 declare const __ALMA_VERSION__: string | undefined;
+// The bundle stamp is the version truth: an inherited ALMA_VERSION can be
+// the previous release's (daemon definition or user environment left over
+// from before an in-place update) and must not make this server report
+// the old version. Only unstamped dev builds fall back to the env.
 const version = typeof __ALMA_VERSION__ === 'string' ? __ALMA_VERSION__ : process.env.ALMA_VERSION || '0.0.0-dev';
-if (!process.env.ALMA_VERSION) process.env.ALMA_VERSION = version;
+process.env.ALMA_VERSION = version;
 
 /**
  * Point the server at the bundled resources (<package>/resources, laid out

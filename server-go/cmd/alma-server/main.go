@@ -369,6 +369,18 @@ func main() {
 		log.Fatalf("[alma-server] listen: %v", err)
 	}
 	env := setEnv(os.Environ(), "ALMA_PORT", strconv.Itoa(port))
+	// A stamped binary is the version truth: a launcher that still passes
+	// the previous release's ALMA_VERSION (daemon definition written
+	// before an in-place update, desktop app inheriting a stale user
+	// environment) must not make this server — or the Node child, whose
+	// app.getVersion() reads the env — report the old version.
+	if bv := strings.TrimSpace(buildVersion); bv != "" {
+		if inherited := strings.TrimSpace(os.Getenv("ALMA_VERSION")); inherited != "" && inherited != bv {
+			log.Printf("[alma-server] ignoring inherited ALMA_VERSION=%q; this binary is %q", inherited, bv)
+		}
+		env = setEnv(env, "ALMA_VERSION", bv)
+		os.Setenv("ALMA_VERSION", bv)
+	}
 	// The secrets table's keys (desktop-native ss_server_key.go) are for
 	// Node alone: env keeps them for it, and nothing else this process
 	// starts (terminals, CLIs) inherits them.

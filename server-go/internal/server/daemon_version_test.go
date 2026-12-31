@@ -12,10 +12,26 @@ import (
 )
 
 func TestServerVersionResolution(t *testing.T) {
-	t.Run("prefers ALMA_VERSION env", func(t *testing.T) {
+	t.Run("ALMA_VERSION env is only a fallback", func(t *testing.T) {
 		s := &Server{nodeEnv: []string{"ALMA_VERSION=0.4.9999"}}
 		if got := s.serverVersion(); got != "0.4.9999" {
 			t.Fatalf("serverVersion = %q, want 0.4.9999", got)
+		}
+	})
+
+	t.Run("stale ALMA_VERSION does not override bundle stamps", func(t *testing.T) {
+		dir := t.TempDir()
+		script := filepath.Join(dir, "server.mjs")
+		if err := os.WriteFile(script, []byte("// alma-version: 0.4.3174\nconsole.log('hi');\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s := &Server{
+			nodeScript: script,
+			nodeEnv:    []string{"ALMA_VERSION=0.4.3172"},
+			cfg:        Config{BuildVersion: "0.4.3174"},
+		}
+		if got := s.serverVersion(); got != "0.4.3174" {
+			t.Fatalf("serverVersion = %q, want 0.4.3174 (bundle stamp beats stale env)", got)
 		}
 	})
 
@@ -79,7 +95,9 @@ func TestHealthEndpointExposesDaemonAndVersion(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if got.Status != "ok" || !got.Daemon || got.Version != "0.4.2752" || got.GoVersion != "0.4.2705" || !got.VersionMismatch || got.DataDir != dataDir || got.ExecPath == "" {
+	// The binary's stamp is the version health reports; a differing
+	// inherited ALMA_VERSION (0.4.2752 here) no longer overrides it.
+	if got.Status != "ok" || !got.Daemon || got.Version != "0.4.2705" || got.GoVersion != "0.4.2705" || got.VersionMismatch || got.DataDir != dataDir || got.ExecPath == "" {
 		t.Fatalf("got %+v", got)
 	}
 }
