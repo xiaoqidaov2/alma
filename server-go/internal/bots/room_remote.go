@@ -3,6 +3,7 @@ package bots
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 )
@@ -172,6 +173,15 @@ func (o *Orchestrator) OnRouterMessageFiles(ctx context.Context, roomThreadID, t
 	members := o.memberProfiles(ctx, room)
 	msg := RoomLine{ID: msgID, Kind: "router", Text: clean}
 	only := o.routeRoomMessage(ctx, host, room, members, clean, msg)
+	// Mark the named members as owing a dispatch reply so the loop cap
+	// cannot drop it; only==nil means the dispatch is for everyone.
+	o.mu.Lock()
+	for _, b := range members {
+		if only == nil || slices.Contains(only, b.ID) {
+			o.runnerLocked(roomThreadID, b.ID).routerOwed = true
+		}
+	}
+	o.mu.Unlock()
 	o.wakeRoomBots(ctx, room, "", only)
 	o.emitRoomChanged(ctx, roomThreadID)
 	return msgID, nil

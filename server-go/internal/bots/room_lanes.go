@@ -307,6 +307,11 @@ type roomRunner struct {
 	// this bot neither stops it nor holds its draft. owedNext is a newer
 	// word for it that its turn at work was not stopped for.
 	owed, owedNext time.Time
+	// routerOwed: a Router dispatch named this bot and its reply is still
+	// owed. The loop cap bounds agent chatter since the owner spoke; it
+	// must not mute a directed dispatch reply (2027-01-01: cap reached,
+	// every Router dispatch reply was silently dropped).
+	routerOwed bool
 	// ranAt is when the run at work began; ownerHeld counts its replies
 	// HELD against the owner's own newer words.
 	ranAt     time.Time
@@ -726,6 +731,9 @@ func (o *Orchestrator) runRunner(roomID, botID string) {
 			case r.retry == nil:
 				r.owed = time.Time{}
 			}
+			if !r.pending {
+				r.routerOwed = false
+			}
 		}
 		cancel()
 		r.cancel = nil
@@ -793,6 +801,7 @@ func (o *Orchestrator) cancelRoomLanesExcept(roomID, exceptBotID string, markPau
 		r.pending = false
 		r.yieldSince = time.Time{}
 		r.owed, r.owedNext = time.Time{}, time.Time{}
+		r.routerOwed = false
 		if exceptBotID != "" && id == exceptBotID && r.busy {
 			r.pausedRoom = true
 			continue
@@ -1807,7 +1816,7 @@ func (o *Orchestrator) commitLane(ctx context.Context, host RoomHost, r *roomRun
 	seen := r.seen
 	roomPaused := st.paused
 	pausedSelf := r.pausedRoom
-	owes, ownerHeld := !r.owed.IsZero(), r.ownerHeld
+	owes, ownerHeld := !r.owed.IsZero() || r.routerOwed, r.ownerHeld
 	directed := maps2Clone(st.directed)
 	o.mu.Unlock()
 	if roomPaused && !pausedSelf {
@@ -1880,7 +1889,7 @@ func (o *Orchestrator) commitLane(ctx context.Context, host RoomHost, r *roomRun
 			stdlog.Printf("[Room] %s in %s: HELD #%d (repeats %s)", bot.Slug, room.ThreadID, held, peer.Slug)
 			return &roomHold{held: held, peer: &peer}
 		}
-		if since, _ := roomLoopState(log); since >= roomHardLoopCap {
+		if since, _ := roomLoopState(log); since >= roomHardLoopCap && !owes {
 			// The hard loop cap holds at the gate too: a bot still thinking when
 			// the room reached it does not post past it.
 			st.commit.Unlock()
@@ -2389,7 +2398,7 @@ func (o *Orchestrator) roomTriageGate(ctx context.Context, host RoomHost, room *
 		return false, "", "system-only"
 	}
 	sinceHuman, distinct := roomLoopState(log)
-	if by := roomCaller(room, bot.ID, unread); by != "" && sinceHuman < roomHardLoopCap {
+	if by := roomCaller(room, bot.ID, unread); by != "" && (sinceHuman < roomHardLoopCap || strings.HasPrefix(by, "Router")) {
 		return true, by + ` called you by name. Do or answer what they ask of you; when it is only a thanks, an agreement or a wrap-up, reply "(no output)".`, "called by " + by
 	}
 	claimed := o.roomClaimed(ctx, room.ThreadID)

@@ -187,3 +187,33 @@ func TestOnRouterMessageFilesKeepsRouterKind(t *testing.T) {
 	}
 	t.Fatalf("router attachment line missing: %+v", log)
 }
+
+// A directed Router dispatch reply must post even when the room is past
+// the agent loop cap (owner away, bots+router already filled the cap):
+// the cap bounds chatter, not dispatch answers.
+func TestRouterDispatchReplyPastLoopCap(t *testing.T) {
+	g := soloFixture(t)
+	g.set(func(h *fakeHost) {
+		h.turnFn = func(opts StartBotTurnOpts, _ <-chan struct{}) (string, string) {
+			if opts.BotID == g.dev.ID {
+				return "派单收到，正在做", ""
+			}
+			return "(no output)", ""
+		}
+	})
+	author := &BotAuthorMeta{BotID: g.des.ID, Slug: g.des.Slug, Name: g.des.Name}
+	for range roomHardLoopCap + 2 {
+		g.host.PostRoomMessage(g.ctx, g.room.ThreadID, "进度同步", author, nil, "bot-room")
+	}
+	if _, err := g.orch.OnRouterMessage(g.ctx, g.room.ThreadID, "@developer 汇报进度"); err != nil {
+		t.Fatalf("OnRouterMessage: %v", err)
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		for _, p := range g.posts() {
+			if strings.Contains(p.text, "派单收到") {
+				return true
+			}
+		}
+		return false
+	})
+}
